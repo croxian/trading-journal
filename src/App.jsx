@@ -4191,7 +4191,7 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
         onBg?.("l-single", isLecture ? "강의 정리 중… 본 정리" : "실전매매 분석 중… 본 분석");
       }
       const content = [...small.slice(0, k).map(imgBlock), { type: "text", text: mainText(k, notes) }];
-      const result = await claude(sysMain, content, 16000, undefined, AI_MODEL, AI_EFFORT);
+      const result = await claudeFull(sysMain, content, 32000, AI_MODEL, AI_EFFORT);   // 잘림 방지(한도 상향 + 잘리면 재시도)
       const simMatch = result.match(/SIMILAR:\[([\d,\s]*)\]/);
       const lecMatch = result.match(/LECTURE:\s*(\d+)/);
       const analysisText = result.replace(/\n?LECTURE:\s*\d+\s*/g, '').replace(/\n?SIMILAR:\[[\d,\s]*\]\s*$/, '').trim();
@@ -4978,9 +4978,10 @@ function MonthlyReviewTab({ techniques = [], onOpenTrade, onOpenLecture, onBg })
         `## 6. 다음 달 개선 액션 (3~5개, 바로 실행 가능한 체크리스트로. 위 2번의 반복 실수를 직접 겨냥할 것)\n\n` +
         `※ 응답 맨 끝에 다른 텍스트 없이 딱 한 줄: LECTURE:id1,id2,id3  (이 달 복기상 다시 보면 가장 도움될 강의 최대 3개. 반드시 위 [강의록 목록]의 [ID:...] 안 숫자를 그대로 쓸 것 — '강 번호'가 아니라 ID값. 없으면 이 줄 생략)`;
 
-      const result = await claude(
+      // 긴 리포트: 출력 한도 32000, 그래도 잘리면 한도 2배로 1회 재시도(11월 복기가 16000에서 잘려 저장된 문제)
+      const result = await claudeFull(
         "주식 단기매매 복기 코치. 한 달치 매매 데이터를 종합해 구체적이고 실행가능한 개선점을 도출한다. 반드시 제공된 실제 매매/강사 데이터에 근거하고, 날짜·종목을 인용하며, 근거 없는 일반론을 쓰지 않는다.",
-        prompt, 16000, undefined, AI_MODEL, AI_EFFORT);
+        prompt, 32000, AI_MODEL, AI_EFFORT);
       const lecMatch = result.match(/LECTURE:\s*([\d,\s]+)/);
       const lecIds = lecMatch ? lecMatch[1].split(",").map(s => parseInt(s.trim())).filter(n => !isNaN(n)).slice(0, 3) : [];
       const body = result.replace(/\n?LECTURE:\s*[\d,\s]+\s*$/, "").trim();
