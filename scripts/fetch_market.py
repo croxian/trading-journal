@@ -43,7 +43,11 @@ def sb_upsert(rows):
 # 새로 수집한 행·과거 행 모두 대상(한 번 채우면 재조회 안 함). NXT 미거래 종목은 {"none": true}로 마커.
 def _nxt_row(r):
     """market_data 행(data에 bars) → NXT 보정을 붙인 새 행과 결과. 일시 오류면 (None, None)"""
-    d = dict(r["data"]); tb, pb = d["bars"][-1], d["bars"][-2]
+    d = dict(r["data"])
+    if len(d.get("bars", [])) < 2:   # 상장 첫날(봉 1개): 전일이 없고 신규상장주는 NXT에서 거래되지 않음 → 미거래로 확정
+        d["nxt"] = {"none": True, "why": "상장 첫날(전일 없음·NXT 미거래)"}
+        return {"stock": r["stock"], "date": r["date"], "code": r["code"], "data": d}, d["nxt"]
+    tb, pb = d["bars"][-1], d["bars"][-2]
     res = nx.compute(r["code"], tb["date"], pb["date"])
     if res is None:
         return None, None
@@ -63,7 +67,7 @@ def run_nxt_fill(limit=400, recheck=False, rows=None):
         rows = sb_get(f"market_data?select=stock,date,code,data&date=gte.{nx.NXT_START}&order=date.desc")
     todo = [r for r in rows if r.get("code") and isinstance(r.get("data"), dict) and not r["data"].get("skip")
             and ("nxt" not in r["data"] or (recheck and r["data"]["nxt"].get("none") and "why" not in r["data"]["nxt"]))
-            and len(r["data"].get("bars", [])) >= 2
+            and len(r["data"].get("bars", [])) >= 1
             and not (r["date"] == today and now.hour * 60 + now.minute < 20 * 60 + 5)][:limit]   # 당일은 애프터 종료(20:00) 후에만
     print(f"NXT 보정 대상 {len(todo)}건", file=sys.stderr)
     out, done, none, err = [], 0, 0, 0
@@ -112,10 +116,10 @@ if MODE == "quick":
         sys.exit(0)
     dates = ",".join(sorted({d for _, d in qp}))
     have = {(r["stock"], r["date"]): r for r in sb_get(
-        f"market_data?select=stock,date,nxt:data->nxt,skip:data->skip,b1:data->bars->1->>date&date=in.({dates})")}
+        f"market_data?select=stock,date,nxt:data->nxt,skip:data->skip,b0:data->bars->0->>date&date=in.({dates})")}
     missing = [p for p in qp if p not in have]
     need_nxt = [p for p in qp if p in have and nx.enabled() and have[p].get("nxt") is None and not have[p].get("skip")
-                and have[p].get("b1") and NXT_READY(p[1])]
+                and have[p].get("b0") and NXT_READY(p[1])]
     if not missing and not need_nxt:
         sys.exit(0)
     print(f"[{dt.datetime.now():%m-%d %H:%M}] 빠른 수집 — 시세 없음 {len(missing)}건, NXT 보정 대기 {len(need_nxt)}건", file=sys.stderr)
@@ -363,7 +367,7 @@ print(f"수집: 성공 {ok} / 영구실패(마커) {nocode} / 재시도대상 {r
 if MODE in ("upload", "quick"):
     if MODE == "quick" and nx.enabled():
         for i, r in enumerate(results):
-            if r.get("code") and len(r["data"].get("bars", [])) >= 2 and NXT_READY(r["date"]):
+            if r.get("code") and len(r["data"].get("bars", [])) >= 1 and NXT_READY(r["date"]):
                 new, _ = _nxt_row(r)
                 if new: results[i] = new   # 일시 오류면 보정 없이 올리고 다음 실행(1분 뒤)에 보정
     for i in range(0, len(results), 100):
