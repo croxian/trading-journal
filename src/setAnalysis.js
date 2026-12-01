@@ -122,6 +122,79 @@ export const buildMarketSection = (md) => {
     `※ 손익은 기록된 매수가·매도가·실현손익 기준.\n\n`;
 };
 
+// ── 과거 패턴 통계: 로컬 패턴 엔진(D:\stocks kpattern)이 Supabase에 올린 pattern_library / pattern_events ──
+// 이벤트 kind: setup = 패턴의 '기본 조건'이 그날 완성(패턴 완성 여부는 다음 거래일에 갈림), complete = 패턴 전체가 그날 완성
+// 라이브러리 stats: n = 완성 사례 수, n_base·rate = 기본 조건 건수·그중 다음 거래일에 완성된 비율(%), d1_* = '완성 다음날' 결과(중앙값·비율)
+
+// 매매일 직전 거래일. 시세(market_data) 일봉에 매매일이 있으면 그 앞 봉(거래정지일도 봉으로 들어 있음), 없으면 직전 평일
+// — 평일 대체는 공휴일 다음 날엔 휴일을 가리켜 setup을 못 찾을 뿐, 엉뚱한 날의 setup을 붙이지는 않는다
+export const prevTradingDay = (date, md) => {
+  const bars = Array.isArray(md?.bars) ? md.bars : [];
+  const i = bars.findIndex(b => b?.date === date);
+  if (i > 0 && bars[i - 1]?.date) return bars[i - 1].date;
+  const d = new Date(`${date}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return "";
+  do { d.setUTCDate(d.getUTCDate() - 1); } while (d.getUTCDay() === 0 || d.getUTCDay() === 6);
+  return d.toISOString().slice(0, 10);
+};
+
+// 매매일 date에 해당하는 이벤트를 패턴별로 묶음 — 직전 거래일(prevDay)·당일 이벤트만:
+//   setupPrev    직전 거래일 setup   → 매매일이 패턴 완성 여부가 갈리는 '그 다음 날'(rate가 매매일 기준)
+//   completePrev 직전 거래일 complete → 매매일이 '완성 다음날'(d1_* 통계가 곧 매매일 기준 — 상따처럼 매도일로 기록되는 매매)
+//   complete     당일 complete       → d1_*는 그다음 거래일 기준(종배·보유 판단)
+//   setupToday   당일 setup          → 완성 여부는 다음 거래일
+// → [{ id, p(라이브러리 행), setupPrev, completePrev, complete, setupToday }] (라이브러리에 없는 패턴 제외, 매매일 기준 이벤트 우선 정렬)
+export const groupPatternEvents = (events, lib, date, prevDay) => {
+  const byId = new Map();
+  for (const e of Array.isArray(events) ? events : []) {
+    const p = e && lib?.[e.pattern_id];
+    if (!p || (e.kind !== "setup" && e.kind !== "complete")) continue;
+    const role = e.date === date ? (e.kind === "complete" ? "complete" : "setupToday")
+      : prevDay && e.date === prevDay ? (e.kind === "complete" ? "completePrev" : "setupPrev")
+      : null;
+    if (!role) continue;
+    const g = byId.get(e.pattern_id) || { id: e.pattern_id, p, setupPrev: false, completePrev: false, complete: false, setupToday: false };
+    g[role] = true;
+    byId.set(e.pattern_id, g);
+  }
+  const rank = g => (g.setupPrev || g.completePrev ? 0 : g.complete ? 1 : 2);
+  return [...byId.values()].sort((a, b) => rank(a) - rank(b) || (b.p.stats?.n ?? 0) - (a.p.stats?.n ?? 0));
+};
+
+const sgnPct = (v) => (v == null ? "-" : `${v > 0 ? "+" : ""}${v}%`);
+const ratePct = (v) => (v == null ? "-" : `${v}%`);
+
+// 패턴 1개 설명(프롬프트 줄·상세 배지 공용): 언제(전일/당일 · 기본 조건/완성) + 기본 조건 대비 완성률 + 완성 다음날 결과
+export const describePatternGroup = ({ id, p, setupPrev, completePrev, complete, setupToday }, prevDay) => {
+  const s = p.stats || {};
+  const when = [
+    completePrev && `전 거래일(${prevDay})에 패턴 완성 → 매매일이 '완성 다음날'(완성 다음날 통계 = 매매일 결과의 기준선)`,
+    setupPrev && `전 거래일(${prevDay})에 기본 조건 완성 → 매매일이 패턴 완성 여부가 갈리는 날`,
+    complete && "매매일에 패턴 완성(완성 다음날 통계 = 다음 거래일 기준선)",
+    setupToday && "매매일에 기본 조건 완성 → 완성 여부는 다음 거래일",
+  ].filter(Boolean).join(" / ");
+  const base = s.n_base != null
+    ? `과거 기본 조건 ${s.n_base}건 중 ${s.n ?? 0}건(${ratePct(s.rate)})이 다음 거래일에 완성`
+    : `과거 완성 사례 ${s.n ?? 0}건`;
+  const d1 = s.n
+    ? `. 완성 다음날: 종가 중앙 ${sgnPct(s.d1_close_med)}·고가 중앙 ${sgnPct(s.d1_high_med)}·상한가 마감 ${ratePct(s.d1_lu_rate)}·플러스 마감 ${ratePct(s.d1_win)}`
+    : "";
+  const cats = Array.isArray(p.journal_categories) && p.journal_categories.length ? ` (관련 기법: ${p.journal_categories.join("·")})` : "";
+  return `${p.name || id}${cats} — ${when}. ${base}${d1}`;
+};
+
+// 분석 프롬프트 블록(앱의 세트 분석·놓친 자리 심화 분석에서 marketSection 뒤에 붙임). 해당 패턴이 없으면 ""
+// prevDay: 매매일 직전 거래일(prevTradingDay(date, 시세)) — 생략하면 직전 평일
+export const buildPatternSection = (events, lib, date, prevDay = prevTradingDay(date)) => {
+  const groups = groupPatternEvents(events, lib, date, prevDay);
+  if (!groups.length) return "";
+  const dataTo = groups.map(g => g.p.data_to).filter(Boolean).sort().pop();
+  return `[과거 패턴 통계 — 로컬 패턴 엔진(kpattern) 일봉 집계${dataTo ? `, ${dataTo}까지 데이터` : ""}. 참고용 기준선이며 확정 사실 아님]\n` +
+    groups.map(g => `- ${describePatternGroup(g, prevDay)}`).join("\n") + "\n" +
+    `※ 2025-03-04 이후 일봉은 NXT 시간외가 섞인 통합 가격일 수 있고(상한가 판정 오차), 상장폐지 종목 대부분·일부 우선주가 빠져 있어 사례 수·비율이 실제와 다를 수 있다. ` +
+    `당일 사실은 KRX 시세를, 기법 평가는 강의록을 따르고 이 통계는 '이 자리의 과거 평균적 결과'로만 참고할 것 — 완성 사례가 적으면(20건 미만) 표본이 작다고 밝힐 것.\n\n`;
+};
+
 // 세트별 가변 블록. items: [{label, trade, observe, relatedIds}], charts: [{n, labels}] (중복 제거된 내 차트), liveImgCount: 교본/실전 이미지 수
 export const buildSetVariableText = ({ stock, date, dayLabel, items, charts, liveImgCount, liveImgDropped, liveImgIsSameStock, marketSection, liveSection, sameStockLiveNote, pastTrades, correctionsCtx }) => {
   const rules = [...new Set(items.map(it => techRule(it.trade.technique)).filter(Boolean))];

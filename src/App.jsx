@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef, useLayoutEffect } from "react
 import JSZip from "jszip";
 import * as XLSX from "xlsx";
 import { createClient } from "@supabase/supabase-js";
-import { TRADE_CATEGORIES, CHART_ANGLE_NOTE, CHART_TF_NOTE, CHART_RULES_TEXT, SET_SYSTEM, buildStaticText, buildSetVariableText, parseSetResult, withMissed, parseMissed, stripMissed, AI_MISSED_PREFIX, buildMarketSection, buildMissedCard, isMissedCard, isAiMissedReason, lectureSubsetText, MISSED_DEEP_SYSTEM, buildMissedDeepText, parseMissedDeep } from "./setAnalysis.js";
+import { TRADE_CATEGORIES, CHART_ANGLE_NOTE, CHART_TF_NOTE, CHART_RULES_TEXT, SET_SYSTEM, buildStaticText, buildSetVariableText, parseSetResult, withMissed, parseMissed, stripMissed, AI_MISSED_PREFIX, buildMarketSection, buildMissedCard, isMissedCard, isAiMissedReason, lectureSubsetText, MISSED_DEEP_SYSTEM, buildMissedDeepText, parseMissedDeep, prevTradingDay, groupPatternEvents, describePatternGroup, buildPatternSection } from "./setAnalysis.js";
 
 // ==================== 상수 / 설정 ====================
 const TABS = ["🏠 대시보드", "📝 매매일지", "📊 통계", "📚 강의록", "🔴 실전매매", "📅 월간복기"];
@@ -105,6 +105,37 @@ const waitMarketData = async (stock, date, onWait) => {
     md = await sbGetMarketData(stock, date);
   }
   return md;
+};
+// 과거 패턴 통계 — 로컬 패턴 엔진(D:\stocks kpattern)이 `kpat export-journal --upload`로 올린 pattern_library / pattern_events (scripts/pattern_tables.sql)
+// 그 종목의 패턴 이벤트: 매매일과 직전 7일(연휴 뒤에도 전 거래일 setup 포함). 테이블 미생성·실패면 []
+const sbGetPatternEvents = async (stock, date) => {
+  const name = String(stock || "").split(",")[0].trim();
+  if (!name || !/^\d{4}-\d{2}-\d{2}$/.test(date || "")) return [];
+  try {
+    const from = new Date(Date.parse(`${date}T00:00:00Z`) - 7 * 864e5).toISOString().slice(0, 10);
+    const r = await fetch(`${SB_URL}/rest/v1/pattern_events?stock=eq.${encodeURIComponent(name)}&date=gte.${from}&date=lte.${date}&select=pattern_id,kind,date,data`, { headers: HDR });
+    return r.ok ? await r.json() : [];
+  } catch { return []; }
+};
+// 패턴 라이브러리(통계)는 하루 한 번 바뀜 → 성공한 응답만 1시간 캐시(테이블 미생성·로그인 전 실패는 캐시하지 않고 다음에 다시 시도)
+let patternLibCache = null, patternLibAt = 0;
+const sbGetPatternLibrary = async () => {
+  if (patternLibCache && Date.now() - patternLibAt < 36e5) return patternLibCache;
+  try {
+    const r = await fetch(`${SB_URL}/rest/v1/pattern_library?select=id,name,stats,journal_categories,data_to`, { headers: HDR });
+    if (!r.ok) return patternLibCache || {};
+    patternLibCache = Object.fromEntries((await r.json()).map(p => [p.id, p]));
+    patternLibAt = Date.now();
+    return patternLibCache;
+  } catch { return patternLibCache || {}; }
+};
+// 분석 프롬프트용 과거 패턴 통계 블록(setAnalysis.buildPatternSection). md = 그날 시세(직전 거래일 판정용, 없으면 직전 평일 기준)
+// 테이블 미생성·조회 실패·해당 패턴 없음이면 "" — 분석은 그대로 진행
+const patternSectionFor = async (stock, date, md) => {
+  try {
+    const [ev, lib] = await Promise.all([sbGetPatternEvents(stock, date), sbGetPatternLibrary()]);
+    return buildPatternSection(ev, lib, date, prevTradingDay(date, md));
+  } catch { return ""; }
 };
 const sbDelete = async (table, id) => {
   const r = await fetch(`${SB_URL}/rest/v1/${table}?id=eq.${id}`, { method: "DELETE", headers: HDR });
@@ -1337,6 +1368,49 @@ const parseLecs = (s) => { const m = s && s.match(LECS_RE); return m ? m[1].spli
 const stripLecs = (s) => (s ? s.replace(LECS_RE, "").trim() : s);
 const withLecs = (text, ids) => (ids && ids.length ? `${text}\n<!--LECS:${ids.join(",")}-->` : text);
 
+// 🧩 과거 패턴 배지(매매일지 상세): 이 매매일에 해당하는 패턴(직전 거래일·당일의 기본 조건/완성) — 로컬 패턴 엔진이 올린 pattern_events 기준
+// 테이블 미생성·해당 없음이면 아무것도 그리지 않음. 배지를 누르면 통계 한 줄 + PC의 HTML 리포트 경로. 매매가 바뀌면 key로 새로 마운트
+const PATTERN_REPORT_DIR = "D:\\stocks\\reports";
+const PatternBadges = ({ stock, date }) => {
+  const [res, setRes] = useState(null);     // { groups, prevDay }
+  const [open, setOpen] = useState(null);   // 펼친 패턴 id
+  useEffect(() => {
+    if (!stock || !date) return;
+    let alive = true;
+    Promise.all([sbGetPatternEvents(stock, date), sbGetPatternLibrary(), sbGetMarketData(stock, date)])
+      .then(([ev, lib, md]) => {
+        const prevDay = prevTradingDay(date, md);
+        if (alive) setRes({ groups: groupPatternEvents(ev, lib, date, prevDay), prevDay });
+      })
+      .catch(() => { /* 배지 없이 표시 */ });
+    return () => { alive = false; };
+  }, [stock, date]);
+  if (!res?.groups.length) return null;
+  const when = g => [g.completePrev && "전일 완성", g.setupPrev && "전일 기본 조건", g.complete && "당일 완성", g.setupToday && "당일 기본 조건"].filter(Boolean).join("·");
+  const cur = open && res.groups.find(g => g.id === open);
+  return (
+    <div style={{ marginBottom: 12, fontSize: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <span style={{ color: "#777", fontSize: 11 }}>🧩 과거 패턴</span>
+        {res.groups.map(g => (
+          <button key={g.id} onClick={() => setOpen(o => (o === g.id ? null : g.id))} title="과거 사례 기준 참고 통계 — 누르면 자세히"
+            style={{ padding: "2px 8px", borderRadius: 4, cursor: "pointer", fontSize: 11.5, background: open === g.id ? "#2a3550" : "#1c2233", border: "1px solid #34405e", color: "#a9bce6" }}>
+            {g.p.name || g.id} · {when(g)}
+          </button>
+        ))}
+      </div>
+      {cur && (
+        <div style={{ marginTop: 6, padding: "7px 10px", borderRadius: 6, background: "#141a24", border: "1px solid #2a3a5a", color: "#aab", lineHeight: 1.6 }}>
+          <div>{describePatternGroup(cur, res.prevDay)}</div>
+          <div style={{ color: "#667", fontSize: 11, marginTop: 3 }}>
+            참고용 기준선(확정 사실 아님) — NXT 시간외 혼입·상장폐지 종목 누락 가능 · PC 리포트: {`${PATTERN_REPORT_DIR}\\${cur.id}.html`}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 // ==================== 매매일지 탭 ====================
 function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeConsumed, onBg }) {
   const [trades, setTrades] = useState([]);
@@ -2001,8 +2075,10 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
       }
       // 강의록: 제안의 근거 강의 + 기법 키워드 매칭(기법당 최대 3개)
       const lecIds = [...new Set(items.flatMap(({ sug }) => [Number(sug.lecture) || null, ...relatedLecIdsOf(sug.technique).slice(0, 3)]).filter(Boolean))];
-      let marketSection = "";
-      try { marketSection = buildMarketSection(await waitMarketData(head.stock, head.date, () => onBg?.(bgId, `⏳ 시세 수집 대기 중… ${head.stock} (저장 후 1분 안에 서버가 수집)`))); } catch {}
+      let marketSection = "", md = null;
+      try { md = await waitMarketData(head.stock, head.date, () => onBg?.(bgId, `⏳ 시세 수집 대기 중… ${head.stock} (저장 후 1분 안에 서버가 수집)`)); marketSection = buildMarketSection(md); } catch { /* 시세 없이 진행 */ }
+      // 과거 패턴 통계(로컬 패턴 엔진) — 참고용 기준선. 테이블이 없거나 조회가 실패하면 ""라 분석은 그대로
+      marketSection += await patternSectionFor(head.stock, head.date, md);
       // 동일 종목·동일 날짜 교본(강사 B/S)은 놓친 자리의 핵심 근거라 포함
       let sameStockLiveNote = "";
       const liveImgs = [];
@@ -2076,9 +2152,11 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
       const items = members.map((t, i) => ({ label: labels[i], trade: t, observe: isObserveTrade(t), relatedIds: relatedLecIdsOf(t.technique) }));
 
       // 3. KRX 실제 시세 - 차트 판독보다 우선하는 확정 사실
-      let marketSection = "";
+      let marketSection = "", md = null;
       // KRX + NXT 보정(setAnalysis.js). 방금 쓴 매매라 아직 수집 전이면 서버 수집을 잠깐 기다림
-      try { marketSection = buildMarketSection(await waitMarketData(base.stock, base.date, () => isDetail && onBg?.(bgId, `⏳ 시세 수집 대기 중… ${base.stock} (저장 후 1분 안에 서버가 수집)`))); } catch {}
+      try { md = await waitMarketData(base.stock, base.date, () => isDetail && onBg?.(bgId, `⏳ 시세 수집 대기 중… ${base.stock} (저장 후 1분 안에 서버가 수집)`)); marketSection = buildMarketSection(md); } catch { /* 시세 없이 진행 */ }
+      // 3-1. 과거 패턴 통계(로컬 패턴 엔진 kpattern) — 참고용 기준선. 테이블이 없거나 조회가 실패하면 ""라 분석은 그대로
+      marketSection += await patternSectionFor(base.stock, base.date, md);
 
       // 4. 과거 유사 매매(세트 밖) 15건
       const pastTradesArr = trades.filter(t => !ids.includes(t.id) && !t.deletedAt && t.reason).slice(0, 15);
@@ -3449,6 +3527,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
                     style={{ padding: "4px 10px", background: "#3a1a1a", border: "none", color: "#e74c3c", borderRadius: 5, cursor: "pointer", fontSize: 12 }}>🗑️ 삭제</button>
                 )}
               </div>
+              <PatternBadges key={`${selected.stock}|${selected.date}`} stock={selected.stock} date={selected.date} />
               <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 8, marginBottom: 14 }}>
                 {[["매수가", selected.buyPrice], ["매도가", selected.sellPrice], ["수익률", `${selected.pnlRate}%`], ["실현손익", selected.pnl], ["매입금액", selected.amount]].map(([l, v]) => {
                   const needsComma = ["매수가","매도가","실현손익","매입금액"].includes(l);
