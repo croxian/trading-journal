@@ -51,11 +51,13 @@ const sbGetLiveImages = async (id) => {
   const d = await r.json();
   try { return normLiveImgs(JSON.parse(d[0]?.images || "[]")); } catch { return []; }
 };
+// category 컬럼 미생성 환경용: category만 뺀 얕은 복사본
+const withoutCategory = (o) => { const rest = { ...o }; delete rest.category; return rest; };
 const sbPatchLive = async (id, data) => {
   const HDR2 = { ...HDR, Prefer: "return=minimal" };
   let r = await fetch(`${SB_URL}/rest/v1/live_trades?id=eq.${id}`, { method: "PATCH", headers: HDR2, body: JSON.stringify(data) });
   if (!r.ok && "category" in data) { // category 컬럼 미생성 시 제외하고 재시도
-    const { category, ...rest } = data;
+    const rest = withoutCategory(data);
     r = await fetch(`${SB_URL}/rest/v1/live_trades?id=eq.${id}`, { method: "PATCH", headers: HDR2, body: JSON.stringify(rest) });
   }
   if (!r.ok) throw new Error(await r.text());
@@ -64,7 +66,7 @@ const sbPatchLive = async (id, data) => {
 const sbUpsertLive = async (rows) => {
   let r = await fetch(`${SB_URL}/rest/v1/live_trades`, { method: "POST", headers: HDR, body: JSON.stringify(rows) });
   if (!r.ok) {
-    const stripped = rows.map(({ category, ...rest }) => rest);
+    const stripped = rows.map(withoutCategory);
     r = await fetch(`${SB_URL}/rest/v1/live_trades`, { method: "POST", headers: HDR, body: JSON.stringify(stripped) });
   }
   if (!r.ok) throw new Error(await r.text());
@@ -213,7 +215,7 @@ const sbDeleteOldFlowReviews = async (before) => {
 };
 const FLOW_CACHE = "flow_reviews_cache";
 const loadFlowCache = () => { try { return JSON.parse(localStorage.getItem(FLOW_CACHE) || "[]"); } catch { return []; } };
-const saveFlowCache = (list) => { try { localStorage.setItem(FLOW_CACHE, JSON.stringify(list.slice(0, 200))); } catch {} };
+const saveFlowCache = (list) => { try { localStorage.setItem(FLOW_CACHE, JSON.stringify(list.slice(0, 200))); } catch { /* 저장 공간 부족 등 — 로컬 캐시는 없어도 됨 */ } };
 
 // 매매일지 분석 작업 저장소 — 모듈 수준이라 탭 이동(컴포넌트 언마운트)해도 유지
 // - 대기열: 배치/흐름 분석을 순서대로 1건씩 실행 (흐름분석이 앞서 넣은 배치 분석 결과를 쓰도록 순서 보장)
@@ -291,7 +293,7 @@ const matchStockName = (a, b) => {
 // 월간복기 리포트 localStorage 저장(월별, 새로고침 유지)
 const reviewKey = (m) => `monthly_review_${m}`;
 const loadReview = (m) => { try { return JSON.parse(localStorage.getItem(reviewKey(m)) || "null"); } catch { return null; } };
-const saveReview = (m, content, at) => { try { localStorage.setItem(reviewKey(m), JSON.stringify({ content, at: at || new Date().toISOString() })); } catch {} };
+const saveReview = (m, content, at) => { try { localStorage.setItem(reviewKey(m), JSON.stringify({ content, at: at || new Date().toISOString() })); } catch { /* 로컬 캐시 실패는 무시(클라우드 저장본이 기준) */ } };
 
 const liveTradeToRow = (t) => ({
   id: t.id, title: t.title || null, stock: t.stock, date: t.date,
@@ -519,7 +521,7 @@ const claude = async (system, userContent, maxTokens = 1000, temperature, model 
       let res;
       try {
         res = await callApi("/api/claude", { method: "POST", headers, body });
-      } catch (e) { if (e.status === 401) throw e; throw new Error(`네트워크 오류 (연결): ${e.message}`); }
+      } catch (e) { if (e.status === 401) throw e; throw new Error(`네트워크 오류 (연결): ${e.message}`, { cause: e }); }
       if (res.status === 504) { const err = new Error("서버 처리 시간(5분) 초과 — 다시 시도해 주세요"); err.status = 504; throw err; }
       if (res.ok) {
         const data = await res.json();
@@ -533,7 +535,7 @@ const claude = async (system, userContent, maxTokens = 1000, temperature, model 
         continue;
       }
       let msg = res.status;
-      try { const d = await res.json(); msg = d.error?.message || msg; } catch {}
+      try { const d = await res.json(); msg = d.error?.message || msg; } catch { /* 오류 본문이 JSON이 아니면 상태 코드만 표시 */ }
       const err = new Error(`API 오류 ${res.status}: ${msg}`);
       err.status = res.status;
       throw err;
@@ -552,12 +554,12 @@ const claude = async (system, userContent, maxTokens = 1000, temperature, model 
   if (r.text.trim()) return r.text;
   // 빈 응답/거부: ① 대체 모델(이미지 포함 그대로) → ② 첨부 이미지가 안전분류기 오탐을 일으킨 경우 대비, 이미지 빼고 텍스트만
   if (fb) {
-    try { const r2 = await post(fb, system, userContent); if (r2.text.trim()) return r2.text; } catch {}
+    try { const r2 = await post(fb, system, userContent); if (r2.text.trim()) return r2.text; } catch { /* 대체 모델도 실패 → 다음 단계(이미지 제외 재시도) */ }
   }
   if (Array.isArray(userContent) && userContent.some(b => b.type === "image")) {
     const textOnly = userContent.filter(b => b.type !== "image");
     const sys2 = (system ? system + "\n" : "") + "(참고: 첨부 이미지는 처리 불가로 제외됨. 텍스트만으로 분석하고, 차트/이미지 기반 항목은 '이미지 없음'으로 명시.)";
-    try { const r3 = await post(model, sys2, textOnly, effort); if (r3.text.trim()) return r3.text; } catch {}
+    try { const r3 = await post(model, sys2, textOnly, effort); if (r3.text.trim()) return r3.text; } catch { /* 이것도 실패 → 아래에서 원래 응답 기준으로 오류 */ }
   }
   throw new Error(r.stop === "refusal"
     ? "모델이 응답을 거부했습니다(refusal). 대체 모델·이미지 제외로 재시도했으나 실패 — 이미지를 교체하거나 텍스트만으로 시도해 주세요."
@@ -577,16 +579,16 @@ const claudeFull = async (system, content, maxTokens, model, effort) => {
 const parseJSON = async (text) => {
   const m = text.match(/\{[\s\S]*\}|\[[\s\S]*\]/);
   if (!m) throw new Error("JSON 없음");
-  try { return JSON.parse(m[0]); } catch {}
+  try { return JSON.parse(m[0]); } catch { /* 아래 보정 파싱으로 */ }
   try {
     const fixed = m[0].replace(/:\s*"([\s\S]*?)(?<!\\)"(?=\s*[,}\]])/g, (_, v) =>
       `: "${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "").replace(/\t/g, "\\t")}"`);
     return JSON.parse(fixed);
-  } catch {}
+  } catch { /* 다음 보정으로 */ }
   try {
     const cleaned = m[0].replace(/,\s*([}\]])/g, "$1").replace(/([{,]\s*)(\w+):/g, '$1"$2":');
     return JSON.parse(cleaned);
-  } catch {}
+  } catch { /* 아래에서 파싱 실패 처리 */ }
   throw new Error("AI 응답 파싱 실패. 이미지를 다시 붙여넣어 주세요.");
 };
 const toBase64 = (file) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result.split(",")[1]); r.onerror = () => rej(new Error("파일 읽기 실패")); r.readAsDataURL(file); });
@@ -870,6 +872,19 @@ const useIsMobile = () => {
   return w < 640;
 };
 
+// 렌더 중 Date.now() 대신 쓰는 현재 시각(상태). ms마다 갱신하고 켜지는 즉시 한 번 갱신, ms가 0이면 멈춤
+const useNow = (ms) => {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!ms) return;
+    const tick = () => setNow(Date.now());
+    const first = setTimeout(tick, 0);
+    const id = setInterval(tick, ms);
+    return () => { clearTimeout(first); clearInterval(id); };
+  }, [ms]);
+  return now;
+};
+
 // 상세보기에서 목록으로 돌아갈 때, 직전에 보던 항목이 화면 맨 위에 보이도록 스크롤 위치 복원
 const useScrollRestore = (view) => {
   const targetIdRef = useRef(null);
@@ -1068,12 +1083,12 @@ function LectureTab({ pendingLecture, onConsumed }) {
   useEffect(() => { techsRef.current = techniques; }, [techniques]);
   useEffect(() => { selectedRef.current = selected; }, [selected]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try { const rows = await sbGet("techniques"); setTechniques(rows.map(rowToTech)); }
-    catch (e) { setFeedback(`❌ 로드 실패: ${e.message}`); }
-    setLoading(false);
-  }, []);
+  // 목록 로드. setState는 응답 뒤(.then)에만 둬서 마운트 effect 안에서 동기 setState가 없게 함(loading 초기값 true)
+  const load = useCallback(() => sbGet("techniques")
+    .then(rows => setTechniques(rows.map(rowToTech)))
+    .catch(e => setFeedback(`❌ 로드 실패: ${e.message}`))
+    .finally(() => setLoading(false)), []);
+  const reload = () => { setLoading(true); return load(); };   // 새로고침 버튼: 로딩 표시 후 다시 받기
   useEffect(() => { load(); }, [load]);
 
   // 다른 탭에서 특정 강의록으로 이동 요청(pendingLecture)이 오면 로딩 후 상세 열기
@@ -1081,6 +1096,7 @@ function LectureTab({ pendingLecture, onConsumed }) {
     if (pendingLecture == null || !techniques.length) return;
     const t = techniques.find(x => x.id === pendingLecture || String(x.id) === String(pendingLecture));
     if (t) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- 다른 탭에서 온 이동 요청(prop)을 목록 로드 뒤 한 번 처리하고 onConsumed로 비움
       setSelected(t); setView("detail"); setFeedback("");
       // 다른 탭에서 열린 강의 상세를 현재 히스토리 항목에 기록 → 앞으로가기/탭 재진입 시 같은 강의로 복원
       window.history.replaceState({ ...(window.history.state || {}), techView: "detail", techId: t.id }, "");
@@ -1205,7 +1221,7 @@ function LectureTab({ pendingLecture, onConsumed }) {
       <div style={{ display: "flex", gap: 8, marginBottom: 16, alignItems: "center" }}>
         {tabBtn(view === "list" && !selected, () => { if (view !== "list" || selected) histRest("list"); setView("list"); setSelected(null); setFeedback(""); }, `기법 목록 (${techniques.length})`)}
         {tabBtn(view === "add", () => { if (view !== "add") window.history.pushState({ ...(window.history.state || {}), techView: "add", techId: undefined }, ""); setView("add"); setSelected(null); setFeedback(""); }, "기법 추가")}
-        <button onClick={load} style={{ marginLeft: "auto", padding: "4px 10px", background: "#2a2d3a", border: "none", color: "#aaa", borderRadius: 5, cursor: "pointer", fontSize: 12 }}>🔄</button>
+        <button onClick={reload} style={{ marginLeft: "auto", padding: "4px 10px", background: "#2a2d3a", border: "none", color: "#aaa", borderRadius: 5, cursor: "pointer", fontSize: 12 }}>🔄</button>
       </div>
 
       {loading && <div style={{ color: "#555", padding: 40, textAlign: "center" }}>로딩 중...</div>}
@@ -1411,6 +1427,24 @@ const PatternBadges = ({ stock, date }) => {
   );
 };
 
+// 과거 유사 매매(매매이유·메모 단어 겹침 순) — 매매일지 상세·세트 분석 공용(컴포넌트 상태를 쓰지 않아 모듈 수준)
+const calcSimilarTrades = (trade, allTrades) => {
+  const src = `${trade.reason || ""} ${trade.memo || ""}`.trim();
+  if (!src) return [];
+  const tokens = [...new Set(src.split(/[\s,./!?()[\]「」『』【】]+/).filter(w => w.length >= 2))];
+  return allTrades
+    .filter(t => t.id !== trade.id && !t.deletedAt && (t.reason || t.memo))
+    .map(t => {
+      const txt = `${t.reason || ""} ${t.memo || ""}`;
+      const score = tokens.reduce((s, w) => s + (txt.includes(w) ? 1 : 0), 0);
+      return { t, score };
+    })
+    .filter(({ score }) => score > 0)
+    .sort((a, b) => b.score - a.score || (b.t.date || "").localeCompare(a.t.date || ""))
+    .slice(0, 8)
+    .map(({ t }) => t);
+};
+
 // ==================== 매매일지 탭 ====================
 function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeConsumed, onBg }) {
   const [trades, setTrades] = useState([]);
@@ -1420,7 +1454,6 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
   const [inputMode, setInputMode] = useState("img0606");
   const [form, setForm] = useState({ stock: "", date: "", buyPrice: "", sellPrice: "", amount: "", pnl: "", pnlRate: "", reason: "", technique: "", memo: "", chartDesc: "" });
   const [imgLoading, setImgLoading] = useState(false);
-  const [aiLoading, setAiLoading] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [selected, setSelected] = useState(null);
   const [chartImg, setChartImg] = useState(null);
@@ -1456,7 +1489,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [flowReport, setFlowReport] = useState(null);   // 흐름 멀티분석 결과 {content, recLectureId, row}
   const [flowAdd, setFlowAdd] = useState(null);         // 흐름분석에 누락 매매 추가 패널 {picked:Set, q}
-  const [flowReviews, setFlowReviews] = useState([]);   // 저장된 흐름분석 목록(휴지통 포함, deleted_at으로 구분)
+  const [flowReviews, setFlowReviews] = useState(loadFlowCache);   // 저장된 흐름분석 목록(휴지통 포함, deleted_at으로 구분) — 첫 화면은 로컬 캐시
   const [flowSearch, setFlowSearch] = useState("");
   const [tradeSets, setTradeSets] = useState(null);     // {key: row} — null이면 trade_sets 테이블 미생성
   const [showSetMarkers, setShowSetMarkers] = useState(false);
@@ -1474,6 +1507,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
   const analysisCacheRef = useRef({});
   const scrollTargetRef = useScrollRestore(view);
   const isMobile = useIsMobile();
+  const trashNow = useNow(listTab === "trash" ? 60 * 1000 : 0);   // 휴지통 '며칠 후 영구삭제' 표시 기준 시각(휴지통을 보는 동안 1분마다)
 
   useEffect(() => { selectedRef.current = selected; }, [selected]);
 
@@ -1489,6 +1523,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
     const el = document.getElementById(`date-sec-${scrollToDate}`);
     if (el) {
       el.scrollIntoView({ behavior: "auto", block: "start" });
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- 렌더된 DOM에서 날짜 섹션을 찾은 결과를 표시(렌더 후에만 알 수 있음)
       setFeedback("");
     } else {
       setFeedback(`❌ ${scrollToDate} 매매 기록 없음`);
@@ -1496,17 +1531,16 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
     setScrollToDate(null);
   }, [scrollToDate, trades, groupByDate]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const rows = await sbGetTrades();
+  // 매매 목록 로드. setState는 응답 뒤(.then)에만 둬서 마운트 effect 안에서 동기 setState가 없게 함(loading 초기값 true)
+  const load = useCallback(() => sbGetTrades()
+    .then(rows => {
       const loaded = rows.map(rowToTrade).sort((a,b) => (b.date||"").localeCompare(a.date||"") || b.id - a.id);
       setTrades(loaded);
       tradesRef.current = loaded;
-    }
-    catch (e) { setFeedback(`❌ 로드 실패: ${e.message}`); }
-    setLoading(false);
-  }, []);
+    })
+    .catch(e => setFeedback(`❌ 로드 실패: ${e.message}`))
+    .finally(() => setLoading(false)), []);
+  const reload = () => { setLoading(true); return load(); };   // 새로고침 버튼·휴지통 복원 후: 로딩 표시 후 다시 받기
 
   // AI 분석/유사매매 결과를 매매별로 캐싱해, 다른 매매를 보고 돌아와도 결과가 바뀌지 않도록 복원
   const restoreAnalysisFor = (trade, allTrades) => {
@@ -1534,9 +1568,8 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
   };
   useEffect(() => { load(); }, [load]);
 
-  // 저장된 흐름분석 로드: 로컬 캐시 즉시 표시 후 클라우드로 갱신(테이블 없으면 캐시 유지)
+  // 저장된 흐름분석 로드: 로컬 캐시(초기값)를 먼저 보여주고 클라우드로 갱신(테이블 없으면 캐시 유지)
   useEffect(() => {
-    setFlowReviews(loadFlowCache());
     const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
     sbDeleteOldFlowReviews(tenDaysAgo).catch(() => {})   // 휴지통 10일 경과분 자동 영구삭제
       .then(() => sbGetFlowReviews())
@@ -1550,6 +1583,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
   // 분석 작업 저장소 구독: 진행 표시 갱신 + 완료 결과 반영 (탭을 떠났다 돌아와도 이 인스턴스가 받음)
   useEffect(() => {
     jobStore.setReporter(onBg);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 외부 작업 저장소 구독 직전 최신 상태로 맞춤(첫 렌더~구독 사이 변경 반영)
     setJobs(jobStore.snapshot());
     return jobStore.subscribe(({ type, job, result, error }) => {
       setJobs(jobStore.snapshot());
@@ -1587,6 +1621,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
   useEffect(() => {
     if (pendingTradeId == null || loading) return;
     const t = trades.find(x => String(x.id) === String(pendingTradeId));
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 다른 탭에서 온 매매 이동 요청(prop)을 로드 뒤 한 번 처리하고 비움
     if (t) openDetail(t);
     else setFeedback("❌ 해당 매매를 찾을 수 없음(삭제되었을 수 있음)");
     onPendingTradeConsumed?.();
@@ -1745,18 +1780,6 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
     e.target.value = "";
   };
 
-  const handleAiAnalysis = async () => {
-    if (!form.reason && !form.chartDesc) { setFeedback("❌ 매매 이유 또는 차트 설명 필요."); return; }
-    setAiLoading(true); setFeedback("");
-    try {
-      const techSummary = techniques.map(t => `[${t.name}] 카테고리:${t.category} / 매수조건:${t.entry?.condition} / 트리거:${t.pattern?.trigger} / 태그:${t.tags?.join(",")}`).join("\n");
-      const result = await claude("주식 매매 코치. 객관적이고 구체적으로 분석.",
-        `[매매]\n종목:${form.stock} 날짜:${form.date}\n매수가:${form.buyPrice} 매도가:${form.sellPrice} 수익률:${form.pnlRate}%\n이유:${form.reason}\n차트:${form.chartDesc || "없음"}\n\n[강의록DB]\n${techSummary}\n\n분석:\n1.유사기법\n2.일치점\n3.불일치/아쉬운점\n4.종합의견`, 1500);
-      setAiAnalysis(result);
-    } catch (e) { setFeedback(`❌ ${e.message}`); }
-    setAiLoading(false);
-  };
-
   const handleSave = async () => {
     if (!form.stock || !form.date || !form.technique) { setFeedback("❌ 종목명, 날짜, 매매 카테고리는 필수."); return; }
     const trade = { ...form, id: Date.now(), createdAt: new Date().toLocaleDateString("ko-KR"), chartImg, aiAnalysis };
@@ -1772,6 +1795,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
     if (pending0397.length === 0) return;
     if (!bulk0397Date && pending0397.some(g => !g.date)) { setFeedback("❌ 날짜를 선택해주세요 — 0328 이미지에서 날짜를 읽지 못했습니다."); return; }
     setFeedback("");
+    // eslint-disable-next-line react-hooks/purity -- 클릭 핸들러 안 — 렌더 중 실행되지 않음(React Compiler 오탐)
     const base = Date.now();
     try {
       // 종목 그룹 × 기법 = 매매 1건(같은 기법 행만 합침). 같은 날 같은 종목 기록들은 자동으로 세트가 됨
@@ -1869,23 +1893,6 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
     return groups;
   };
 
-  const calcSimilarTrades = (trade, allTrades) => {
-    const src = `${trade.reason || ""} ${trade.memo || ""}`.trim();
-    if (!src) return [];
-    const tokens = [...new Set(src.split(/[\s,./!?()\[\]「」『』【】]+/).filter(w => w.length >= 2))];
-    return allTrades
-      .filter(t => t.id !== trade.id && !t.deletedAt && (t.reason || t.memo))
-      .map(t => {
-        const txt = `${t.reason || ""} ${t.memo || ""}`;
-        const score = tokens.reduce((s, w) => s + (txt.includes(w) ? 1 : 0), 0);
-        return { t, score };
-      })
-      .filter(({ score }) => score > 0)
-      .sort((a, b) => b.score - a.score || (b.t.date || "").localeCompare(a.t.date || ""))
-      .slice(0, 8)
-      .map(({ t }) => t);
-  };
-
   const attach0606ToPending = async (file, idx) => {
     setFill0397Loading(true); setFeedback("");
     try {
@@ -1894,7 +1901,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
         { type: "image", source: { type: "base64", media_type: "image/jpeg", data: b64 } },
         { type: "text", text: `키움 [0606] 자동일지차트에서 종목명만 추출. 컴팩트 JSON(줄바꿈 없이)으로 출력:\n{"stock":"종목명"}\n확인불가는 null.` }
       ], 500);
-      const p = await parseJSON(raw);
+      await parseJSON(raw);   // 응답이 JSON이 아니면 여기서 오류 표시(추출한 종목명은 현재 쓰지 않음)
       setPending0397(prev => prev.map((r, j) => j !== idx ? r : {
         ...r, chartImg: b64,
       }));
@@ -2013,6 +2020,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
       const head = members[0];
       const img = head.chartImg ?? await sbGetChartImg(head.id);
       const setText = stripMissed(stripLec(row.analysis));
+      // eslint-disable-next-line react-hooks/purity -- 클릭 핸들러 안 — 렌더 중 실행되지 않음(React Compiler 오탐)
       const base = Date.now();
       const made = sugs.map((m, k) => {
         const lecId = Number(m.lecture) || null;
@@ -2044,7 +2052,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
         return hit ? { ...x, addedId: hit.t.id } : x;
       });
       const next = { ...row, trade_ids: order.join(","), analysis: withLec(withMissed(stripMissed(stripLec(row.analysis)), missed), parseLec(row.analysis)), updated_at: new Date().toISOString() };
-      try { await sbUpsertTradeSet(next); setTradeSets(p => ({ ...(p || {}), [row.key]: next })); } catch {}
+      try { await sbUpsertTradeSet(next); setTradeSets(p => ({ ...(p || {}), [row.key]: next })); } catch { /* trade_sets 미생성 등 — 관망 기록은 이미 저장됨 */ }
       setFeedback(`✅ 관망 기록 ${made.length}건 추가 — 제안 내용으로 바로 채움(재분석 불필요). 더 깊게 보려면 세트 패널의 '🔍 심화 분석'`);
     } catch (e) { setFeedback(`❌ ${e.message}`); }
   };
@@ -2092,7 +2100,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
           if (!picked.length) picked = imgs.filter(im => !imgStock(im, stocks));   // 내 종목 태그가 없으면 태그 없는 이미지만(다른 종목으로 태그된 이미지는 제외)
           picked.forEach(im => liveImgs.push(im.d));
         }
-      } catch {}
+      } catch { /* 교본 없이 분석 */ }
       const dayIdx = dayOfWeek(head.date);
       const deepArgs = {
         stock: head.stock, date: head.date, dayLabel: dayIdx !== null ? `(${DAY_NAMES[dayIdx]})` : "",
@@ -2184,7 +2192,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
             (sameStock.length ? picked : picked.slice(0, 3)).forEach(im => liveImgSrc.push(im.d));   // 같은 종목 교본은 전부, 다른 종목 참고는 교본당 3장
           }
         }
-      } catch {}
+      } catch { /* 실전매매 기록 없이 분석 */ }
 
       // 6. 과거 분석 수정 피드백(가변 — 바뀌어도 고정 블록 캐시를 깨지 않게)
       let correctionsCtx = "";
@@ -2257,7 +2265,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
     const corrected = aiEditText.trim();
     setAiEditMode(false);
     if (corrected && corrected !== original) {
-      try { await sbAddCorrection(original, corrected); } catch {}
+      try { await sbAddCorrection(original, corrected); } catch { /* 피드백 저장 실패해도 수정 내용은 반영 */ }
       setDetailAiAnalysis(corrected);
       if (analysisCacheRef.current[selected?.id]) {
         analysisCacheRef.current[selected.id] = { ...analysisCacheRef.current[selected.id], text: corrected };
@@ -2400,6 +2408,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
     setTrashLoading(true);
     try {
       // 10일 지난 항목 자동 영구삭제
+      // eslint-disable-next-line react-hooks/purity -- 휴지통 탭 클릭 핸들러 안 — 렌더 중 실행되지 않음(React Compiler 오탐)
       const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
       await sbDeleteOld(tenDaysAgo).catch(() => {});
       const rows = await sbGetTrash();
@@ -2412,7 +2421,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
     try {
       await sbPatch(id, { deleted_at: null });
       setTrashTrades(p => p.filter(t => t.id !== id));
-      await load();
+      await reload();
       setFeedback("✅ 복원됨");
     } catch (e) { setFeedback(`❌ ${e.message}`); }
   };
@@ -2689,7 +2698,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
     try {
       await Promise.all([...trashSelectedIds].map(id => sbPatch(id, { deleted_at: null })));
       setTrashTrades(p => p.filter(t => !trashSelectedIds.has(t.id)));
-      await load();
+      await reload();
       setFeedback(`✅ ${trashSelectedIds.size}개 복원됨`);
       setTrashSelectedIds(new Set()); setTrashSelectMode(false);
     } catch (e) { setFeedback(`❌ ${e.message}`); }
@@ -2917,7 +2926,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
         })()}
         <button onClick={triggerCollect} title="보통은 필요 없음: 매매일지를 저장하면 1분 안에 서버가 시세(+NXT 보정)를 자동 수집합니다. 서버가 멈췄을 때 GitHub Actions로 수동 수집(NXT 보정 제외)"
           style={{ marginLeft: "auto", padding: "4px 10px", background: "#2a2d3a", border: "none", color: "#aaa", borderRadius: 5, cursor: "pointer", fontSize: 12 }}>📈 시세 수집</button>
-        <button onClick={load} style={{ padding: "4px 10px", background: "#2a2d3a", border: "none", color: "#aaa", borderRadius: 5, cursor: "pointer", fontSize: 12 }}>🔄</button>
+        <button onClick={reload} style={{ padding: "4px 10px", background: "#2a2d3a", border: "none", color: "#aaa", borderRadius: 5, cursor: "pointer", fontSize: 12 }}>🔄</button>
       </div>
 
       {/* 분석 대기열 + 완료 알림 + 목록 피드백 (목록 화면 공통) */}
@@ -3280,7 +3289,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
                 {trashFlows.length > 0 && <>
                   <div style={{ fontSize: 12, fontWeight: 600, color: "#8ee0a0", padding: "4px 2px 0" }}>🔗 흐름분석 ({trashFlows.length})</div>
                   {trashFlows.map(r => {
-                    const days = Math.max(0, 10 - Math.floor((Date.now() - new Date(r.deleted_at)) / 86400000));
+                    const days = Math.max(0, 10 - Math.floor((trashNow - new Date(r.deleted_at)) / 86400000));
                     return (
                       <div key={`flow-${r.id}`} style={{ ...box, borderColor: "#2a3a2a" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -3313,7 +3322,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
                   </div>
                 )}
                 {trashTrades.map(t => {
-                  const days = Math.max(0, 10 - Math.floor((Date.now() - new Date(t.deletedAt)) / 86400000));
+                  const days = Math.max(0, 10 - Math.floor((trashNow - new Date(t.deletedAt)) / 86400000));
                   const checked = trashSelectedIds.has(t.id);
                   return (
                     <div key={t.id}
@@ -3347,7 +3356,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
       {view === "list" && !selected && listTab === "flow" && (() => {
         const matcher = makeMatcher(flowSearch);
         const list = matcher ? activeFlows.filter(r => matcher(`${r.title || ""} ${stripLec(r.content || "")}`)) : activeFlows;
-        const preview = (c) => stripLec(c || "").replace(/[#*|>`\-]+/g, " ").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\s+/g, " ").trim();
+        const preview = (c) => stripLec(c || "").replace(/[#*|>`-]+/g, " ").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\s+/g, " ").trim();
         return (
           <div style={{ display: "grid", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -3396,6 +3405,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
           const checked = selectedIds.has(t.id);
           return (
             <div key={t.id} id={`trade-row-${t.id}`}
+              // eslint-disable-next-line react-hooks/refs -- onClick 핸들러 — 렌더 중 실행되지 않음(React Compiler 오탐: 렌더 중 IIFE 안 .map 행)
               onClick={() => selectMode ? toggleSelect(t.id) : openDetail(t)}
               style={{ ...box, cursor: "pointer", borderColor: checked ? "#e74c3c" : "#2a2d3a", background: checked ? "#2a1a1a" : "#1a1d27", scrollMarginTop: isMobile ? 90 : 50 }}
               onMouseEnter={e => { if (!checked) e.currentTarget.style.borderColor = "#4f8ef7"; }}
@@ -3482,6 +3492,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
         );
       })()}
 
+      {/* eslint-disable-next-line react-hooks/refs -- 상세 화면 IIFE 안 onClick 핸들러들이 ref를 쓰지만 렌더 중 실행되지 않음(React Compiler 오탐: 렌더 중 IIFE 안 .map) */}
       {!loading && view === "detail" && selected && (() => {
         const detailFiltered = sortTrades(applyTechFilter(trades));
         const detailIdx = detailFiltered.findIndex(t => t.id === selected.id);
@@ -3908,7 +3919,7 @@ function ImgGrid({ images, onRemove, onReorder, stockOpts, onTag }) {
     const [item] = arr.splice(dragIdx, 1);
     arr.splice(i, 0, item);
     onReorder?.(arr);
-    try { navigator.vibrate?.(20); } catch {}
+    try { navigator.vibrate?.(20); } catch { /* 진동 미지원 기기 */ }
     setDragIdx(null); setDragOverIdx(null);
   };
 
@@ -3917,7 +3928,7 @@ function ImgGrid({ images, onRemove, onReorder, stockOpts, onTag }) {
       {images.map((img, i) => (
         <div key={i}
           draggable={!!onReorder}
-          onDragStart={() => { setDragIdx(i); try { navigator.vibrate?.(10); } catch {}; }}
+          onDragStart={() => { setDragIdx(i); try { navigator.vibrate?.(10); } catch { /* 진동 미지원 기기 */ }; }}
           onDragOver={e => { e.preventDefault(); setDragOverIdx(i); }}
           onDragLeave={() => setDragOverIdx(null)}
           onDrop={() => handleDrop(i)}
@@ -3953,13 +3964,12 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
   const [search, setSearch] = useState("");
   // 분류 보기: 전체 / 강의만 / 매매만 — 기기별 기억(편의 설정)
   const [catView, setCatView] = useState(() => { try { return localStorage.getItem("liveCatView") || "all"; } catch { return "all"; } });
-  const pickCat = (v) => { setCatView(v); try { localStorage.setItem("liveCatView", v); } catch {} };
+  const pickCat = (v) => { setCatView(v); try { localStorage.setItem("liveCatView", v); } catch { /* 저장 불가(사생활 보호 모드 등) — 이번 화면에만 적용 */ } };
   const [form, setForm] = useState({ title: "", stock: "", date: "", textContent: "", images: [], category: "" });
   const [feedback, setFeedback] = useState("");
   const [selected, setSelected] = useState(null);
   const [editForm, setEditForm] = useState(null);
   const [editTrade, setEditTrade] = useState(false);
-  const [aiAnalysis, setAiAnalysis] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
   const [similarTrades, setSimilarTrades] = useState([]);
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
@@ -3980,15 +3990,44 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
   useEffect(() => { lTradesRef.current = lTrades; }, [lTrades]);
   useEffect(() => { selectedRef.current = selected; }, [selected]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const rows = await sbGetLiveTrades();
-      setLTrades(rows.map(rowToLiveTrade).sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.id - a.id));
-    } catch (e) { setFeedback(`❌ 로드 실패: ${e.message}`); }
-    setLoading(false);
-  }, []);
+  // 마운트 시 1회 로드(loading 초기값 true). setState는 응답 뒤(.then)에만 둬서 effect 안에서 동기 setState가 없게 함
+  const load = useCallback(() => sbGetLiveTrades()
+    .then(rows => setLTrades(rows.map(rowToLiveTrade).sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.id - a.id)))
+    .catch(e => setFeedback(`❌ 로드 실패: ${e.message}`))
+    .finally(() => setLoading(false)), []);
+  const reload = () => { setLoading(true); return load(); };   // 새로고침 버튼: 로딩 표시 후 다시 받기
   useEffect(() => { load(); }, [load]);
+
+  const calcSimilar = (trade, all) => {
+    const src = trade.textContent || "";
+    if (!src) return [];
+    const tokens = [...new Set(src.split(/[\s,./!?()[\]「」『』【】]+/).filter(w => w.length >= 2))];
+    return all
+      .filter(t => t.id !== trade.id)
+      .map(t => ({ t, score: tokens.reduce((s, w) => s + ((t.textContent || "").includes(w) ? 1 : 0), 0) }))
+      .filter(({ score }) => score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 5)
+      .map(({ t }) => t);
+  };
+
+  const openDetail = async (trade) => {
+    if (window.history.state?.liveId !== trade.id)
+      window.history.pushState({ ...(window.history.state || {}), liveView: "detail", liveId: trade.id }, "");
+    setSelected(trade); setView("detail"); setFeedback(""); setEditTrade(false);
+    setSimilarTrades(trade.aiAnalysis ? calcSimilar(trade, lTrades) : []);
+    setRecLectureId(parseLec(trade.aiAnalysis));  // 저장된 분석의 숨김 마커에서 추천 강의 복원
+    setImgIdx(0); setImgScale(1); setContentTab(search.trim() ? "full" : "summary"); setAiSummary("");
+    // 이미지는 목록에서 제외되므로 상세 진입 시 지연 로딩 (이미 있으면 스킵)
+    if (!trade.images || trade.images.length === 0) {
+      const imgs = await sbGetLiveImages(trade.id);
+      if (imgs.length) {
+        const withImgs = { ...trade, images: imgs };
+        setSelected(s => (s && s.id === trade.id ? { ...s, images: imgs } : s));
+        setLTrades(p => p.map(t => t.id === trade.id ? withImgs : t));
+      }
+    }
+  };
 
   // 브라우저 뒤로가기: 상세 → 목록
   // 다른 탭(추천 강의 등)에서 뒤로 돌아와 새로 마운트되면 현재 히스토리의 상세/수정 상태를 복원(목록으로 덮어쓰지 않음)
@@ -4027,43 +4066,13 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
     const el = document.getElementById(`date-sec-${scrollToDate}`);
     if (el) {
       el.scrollIntoView({ behavior: "auto", block: "start" });
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- 렌더된 DOM에서 날짜 섹션을 찾은 결과를 표시(렌더 후에만 알 수 있음)
       setFeedback("");
     } else {
       setFeedback(`❌ ${scrollToDate} 매매 기록 없음`);
     }
     setScrollToDate(null);
   }, [scrollToDate, lTrades, groupByDate]);
-
-  const calcSimilar = (trade, all) => {
-    const src = trade.textContent || "";
-    if (!src) return [];
-    const tokens = [...new Set(src.split(/[\s,./!?()\[\]「」『』【】]+/).filter(w => w.length >= 2))];
-    return all
-      .filter(t => t.id !== trade.id)
-      .map(t => ({ t, score: tokens.reduce((s, w) => s + ((t.textContent || "").includes(w) ? 1 : 0), 0) }))
-      .filter(({ score }) => score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 5)
-      .map(({ t }) => t);
-  };
-
-  const openDetail = async (trade) => {
-    if (window.history.state?.liveId !== trade.id)
-      window.history.pushState({ ...(window.history.state || {}), liveView: "detail", liveId: trade.id }, "");
-    setSelected(trade); setView("detail"); setFeedback(""); setEditTrade(false);
-    setAiAnalysis(""); setSimilarTrades(trade.aiAnalysis ? calcSimilar(trade, lTrades) : []);
-    setRecLectureId(parseLec(trade.aiAnalysis));  // 저장된 분석의 숨김 마커에서 추천 강의 복원
-    setImgIdx(0); setImgScale(1); setContentTab(search.trim() ? "full" : "summary"); setAiSummary("");
-    // 이미지는 목록에서 제외되므로 상세 진입 시 지연 로딩 (이미 있으면 스킵)
-    if (!trade.images || trade.images.length === 0) {
-      const imgs = await sbGetLiveImages(trade.id);
-      if (imgs.length) {
-        const withImgs = { ...trade, images: imgs };
-        setSelected(s => (s && s.id === trade.id ? { ...s, images: imgs } : s));
-        setLTrades(p => p.map(t => t.id === trade.id ? withImgs : t));
-      }
-    }
-  };
 
   const generateSummary = async () => {
     const target = selected;   // 요약 중 다른 항목으로 이동해도 원래 대상에 저장
@@ -4174,7 +4183,7 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
     const target = selected; // 분석 중 다른 종목으로 이동/이탈해도 원래 대상에 저장
     if (!target?.textContent) { setFeedback("❌ 내용이 없습니다."); return; }
     const isLecture = target.category === "강의";   // 강의(교육) 항목은 매매 B/S가 아닌 '강의 요점 정리'로 분석
-    setAiLoading(true); setAiAnalysis(""); onBg?.("l-single", isLecture ? "강의 정리 중…" : "실전매매 분석 중…");
+    setAiLoading(true); onBg?.("l-single", isLecture ? "강의 정리 중…" : "실전매매 분석 중…");
     try {
       const pastArr = lTrades.filter(t => t.id !== target.id && t.textContent).slice(0, 10);
       const pastText = pastArr.map(t => `[ID:${t.id}] ${t.stock}(${t.date}): ${(t.textContent || "").slice(0, 80)}`).join('\n');
@@ -4184,7 +4193,7 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
       ).join('\n');
       // 차트 이미지 로딩(목록엔 이미지 제외 → 개별 로딩). 차트의 B/S를 강의록+당일 카톡 기반으로 분석
       let imgs = target.images?.length ? target.images : [];
-      if (!imgs.length) { try { imgs = await sbGetLiveImages(target.id); } catch {} }
+      if (!imgs.length) { try { imgs = await sbGetLiveImages(target.id); } catch { /* 이미지 없이 분석 */ } }
       const stocks = stockList(target.stock);
       const tagOf = (i) => imgStock(imgs[i], stocks) || "미지정(차트 상단 인쇄 종목명으로 판단)";
       // 장수 제한 없음: 전송용 축소 후, 본 분석에 앞쪽부터 용량(4.2MB) 안에서 최대한 첨부하고
@@ -4284,7 +4293,6 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
         setLTrades(p => p.map(t => t.id === target.id ? { ...t, aiAnalysis: toSave } : t));
         setSelected(s => (s && s.id === target.id ? { ...s, aiAnalysis: toSave } : s));
       } catch (e) { setFeedback(`⚠️ 저장 실패(분석은 완료): ${e.message}`); }
-      setAiAnalysis(""); // 저장됨 섹션으로 표시되므로 임시 상태 비움
       const sims = isLecture ? []
         : simMatch
           ? pastArr.filter(t => { const ids = simMatch[1].split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n)); return ids.includes(t.id); })
@@ -4320,7 +4328,7 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
           style={{ padding: "5px 14px", borderRadius: 6, border: "none", cursor: "pointer", fontSize: 13, background: view === "add" ? "#e74c3c" : "#2a2d3a", color: view === "add" ? "#fff" : "#aaa" }}>
           추가
         </button>
-        <button onClick={load} style={{ marginLeft: "auto", padding: "4px 10px", background: "#2a2d3a", border: "none", color: "#aaa", borderRadius: 5, cursor: "pointer", fontSize: 12 }}>🔄</button>
+        <button onClick={reload} style={{ marginLeft: "auto", padding: "4px 10px", background: "#2a2d3a", border: "none", color: "#aaa", borderRadius: 5, cursor: "pointer", fontSize: 12 }}>🔄</button>
       </div>
 
       {loading && <div style={{ color: "#555", padding: 40, textAlign: "center" }}>로딩 중...</div>}
@@ -4505,7 +4513,7 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
         return (
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
-              <button onClick={() => { scrollTargetRef.current = `live-row-${selected.id}`; setView("list"); setSelected(null); setFeedback(""); setAiAnalysis(""); setSimilarTrades([]); }}
+              <button onClick={() => { scrollTargetRef.current = `live-row-${selected.id}`; setView("list"); setSelected(null); setFeedback(""); setSimilarTrades([]); }}
                 style={{ background: "none", border: "none", color: "#e74c3c", cursor: "pointer", fontSize: 13 }}>← 목록</button>
               <span style={{ flex: 1 }} />
               <button onClick={() => idx > 0 && openDetail(lTrades[idx - 1])} disabled={idx <= 0}
@@ -4928,10 +4936,10 @@ function StatsTab() {
 function MonthlyReviewTab({ techniques = [], onOpenTrade, onOpenLecture, onBg }) {
   // 매매로 이동했다가 뒤로가기로 복귀하는 경우(reviewReturnScroll 플래그 존재)엔 보던 월을 그대로 복원, 그 외엔 이번 달
   const [month, setMonth] = useState(() => {
-    try { if (sessionStorage.getItem("reviewReturnScroll") != null) return sessionStorage.getItem("reviewMonth") || new Date().toISOString().slice(0, 7); } catch {}
+    try { if (sessionStorage.getItem("reviewReturnScroll") != null) return sessionStorage.getItem("reviewMonth") || new Date().toISOString().slice(0, 7); } catch { /* 저장소 접근 불가 → 이번 달 */ }
     return new Date().toISOString().slice(0, 7);
   }); // YYYY-MM
-  useEffect(() => { try { sessionStorage.setItem("reviewMonth", month); } catch {} }, [month]);
+  useEffect(() => { try { sessionStorage.setItem("reviewMonth", month); } catch { /* 저장소 접근 불가 — 무시 */ } }, [month]);
   const [trades, setTrades] = useState([]);
   const [lives, setLives] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -4948,6 +4956,7 @@ function MonthlyReviewTab({ techniques = [], onOpenTrade, onOpenLecture, onBg })
 
   useEffect(() => {
     let alive = true;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 월이 바뀌면 로컬 캐시를 즉시 보여주고 클라우드본으로 갱신(저장소 동기화)
     setFeedback(""); setSaved(loadReview(month));   // 우선 로컬 캐시 즉시 표시
     (async () => {
       const cloud = await sbGetReview(month);        // 클라우드가 있으면 최신본으로 대체 + 로컬 캐시 갱신
@@ -4961,9 +4970,9 @@ function MonthlyReviewTab({ techniques = [], onOpenTrade, onOpenLecture, onBg })
   useEffect(() => {
     if (loading) return;
     let v;
-    try { v = sessionStorage.getItem("reviewReturnScroll"); } catch {}
+    try { v = sessionStorage.getItem("reviewReturnScroll"); } catch { /* 저장소 접근 불가 → 스크롤 복원 생략 */ }
     if (v == null) return;
-    try { sessionStorage.removeItem("reviewReturnScroll"); } catch {}
+    try { sessionStorage.removeItem("reviewReturnScroll"); } catch { /* 저장소 접근 불가 — 무시 */ }
     const y = parseInt(v) || 0;
     const r1 = requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, y)));
     const tid = setTimeout(() => window.scrollTo(0, y), 150);   // 레이아웃 지연 대비 폴백
@@ -5193,7 +5202,7 @@ function MainApp({ onLogout }) {
   // 별도 히스토리 항목을 push하지 않음 → 이후 openDetail이 push하는 항목이 복기 탭(appTab)을 상속하므로
   // 뒤로가기 '한 번'에 복기 탭으로 복귀. 복귀 시 스크롤 복원을 위해 현재 스크롤 위치를 저장.
   const openTrade = (id) => {
-    try { sessionStorage.setItem("reviewReturnScroll", String(window.scrollY)); } catch {}
+    try { sessionStorage.setItem("reviewReturnScroll", String(window.scrollY)); } catch { /* 저장소 접근 불가 → 스크롤 복원 생략 */ }
     setActiveTab(1);
     setPendingTradeId(id);
   };
