@@ -15,7 +15,8 @@ declare
 begin
   foreach t in array array[
     'trades', 'techniques', 'live_trades', 'market_data',
-    'analysis_corrections', 'monthly_reviews', 'flow_reviews', 'trade_sets'
+    'analysis_corrections', 'monthly_reviews', 'flow_reviews', 'trade_sets',
+    'pattern_library', 'pattern_events'   -- 로컬 패턴 엔진 연동(scripts/pattern_tables.sql)
   ] loop
     if to_regclass('public.' || t) is null then
       raise notice '테이블 없음(건너뜀): %', t;
@@ -38,6 +39,6 @@ select c.relname as table, c.relrowsecurity as rls_on,
 from pg_class c
 join pg_namespace n on n.oid = c.relnamespace and n.nspname = 'public'
 left join pg_policies p on p.schemaname = 'public' and p.tablename = c.relname
-where c.relname in ('trades','techniques','live_trades','market_data','analysis_corrections','monthly_reviews','flow_reviews','trade_sets')
+where c.relname in ('trades','techniques','live_trades','market_data','analysis_corrections','monthly_reviews','flow_reviews','trade_sets','pattern_library','pattern_events')
 group by c.relname, c.relrowsecurity
 order by c.relname;
