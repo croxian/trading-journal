@@ -3998,18 +3998,34 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
   const reload = () => { setLoading(true); return load(); };   // 새로고침 버튼: 로딩 표시 후 다시 받기
   useEffect(() => { load(); }, [load]);
 
-  const calcSimilar = (trade, all) => {
-    const src = trade.textContent || "";
-    if (!src) return [];
-    const tokens = [...new Set(src.split(/[\s,./!?()[\]「」『』【】]+/).filter(w => w.length >= 2))];
-    return all
-      .filter(t => t.id !== trade.id)
-      .map(t => ({ t, score: tokens.reduce((s, w) => s + ((t.textContent || "").includes(w) ? 1 : 0), 0) }))
-      .filter(({ score }) => score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 5)
-      .map(({ t }) => t);
+  // 유사 실전매매: 예전엔 '겹치는 단어 개수'라 흔한 말(오늘·매수·음봉…)이 많은 긴 카톡일수록 위로 와
+  // 최근 길게 남긴 종목(예: 한진칼우)이 아무 분석에나 끼었음 → 드문 단어일수록 무겁게(IDF) 본 코사인 유사도 + 같은 종목 가점,
+  // 강의↔매매는 섞지 않고, 유사도가 낮으면 아예 넣지 않음
+  const liveTokens = (t) => new Set(`${t.stock || ""} ${t.title || ""} ${t.textContent || ""}`
+    .split(/[\s,./!?()[\]「」『』【】:;~"'`·…\-+=<>|]+/).filter(w => w.length >= 2 && !/\d/.test(w)));
+  const rankSimilarLives = (target, all, k = 5) => {
+    const isLec = (t) => t.category === "강의";
+    const pool = all.filter(t => t.id !== target.id && !t.deletedAt && t.textContent && isLec(t) === isLec(target));
+    if (!pool.length || !target.textContent) return [];
+    const docs = pool.map(t => ({ t, set: liveTokens(t) }));
+    const df = new Map();
+    for (const d of docs) for (const w of d.set) df.set(w, (df.get(w) || 0) + 1);
+    const N = docs.length + 1;
+    const idf = (w) => Math.max(0, Math.log(N / (1 + (df.get(w) || 0))));
+    const A = liveTokens(target);
+    const wA = [...A].reduce((n, w) => n + idf(w), 0) || 1;
+    const tStocks = stockList(target.stock);
+    return docs.map(d => {
+      let shared = 0;
+      for (const w of d.set) if (A.has(w)) shared += idf(w);
+      const wB = [...d.set].reduce((n, w) => n + idf(w), 0) || 1;
+      const sameStock = tStocks.length > 0 && stockList(d.t.stock).some(x => tStocks.some(y => matchStockName(x, y)));
+      return { t: d.t, score: shared / Math.sqrt(wA * wB) + (sameStock ? 0.25 : 0) };
+    }).filter(x => x.score >= 0.1)
+      .sort((a, b) => b.score - a.score || b.t.id - a.t.id)
+      .slice(0, k).map(x => x.t);
   };
+  const calcSimilar = (trade, all) => rankSimilarLives(trade, all, 5);
 
   const openDetail = async (trade) => {
     if (window.history.state?.liveId !== trade.id)
@@ -4185,8 +4201,8 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
     const isLecture = target.category === "강의";   // 강의(교육) 항목은 매매 B/S가 아닌 '강의 요점 정리'로 분석
     setAiLoading(true); onBg?.("l-single", isLecture ? "강의 정리 중…" : "실전매매 분석 중…");
     try {
-      const pastArr = lTrades.filter(t => t.id !== target.id && t.textContent).slice(0, 10);
-      const pastText = pastArr.map(t => `[ID:${t.id}] ${t.stock}(${t.date}): ${(t.textContent || "").slice(0, 80)}`).join('\n');
+      const pastArr = isLecture ? [] : rankSimilarLives(target, lTrades, 10);   // 최근 10건이 아니라 이 매매와 비슷한 순(같은 종목 우선)
+      const pastText = pastArr.map(t => `[ID:${t.id}] ${t.stock}(${t.date}): ${(t.textContent || "").replace(/\s+/g, " ").slice(0, 160)}`).join('\n');
       // 강의록 DB 요약 - 강의 추천 + 차트 B/S 분석의 '기본 지식'
       const techSummary = techniques.map(t =>
         `[ID:${t.id}] [${t.name}] 카테고리:${t.category || "-"} / 매수조건:${t.entry?.condition || "-"} / 트리거:${t.pattern?.trigger || "-"} / 청산(수익/손실):${t.exit?.profit || "-"}/${t.exit?.loss || "-"} / 태그:${(t.tags || []).join(",") || "-"}`
@@ -4238,15 +4254,15 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
              `${chartNoteOf(k, !!notes)}\n\n` +
              noteSec +
              `[강의록DB - 기본 지식. 이 매매에 가장 부합하는 기법을 근거로 활용]\n${techSummary || "(없음)"}\n\n` +
-             `[과거 실전매매 참고]\n${pastText || "(없음)"}\n\n` +
+             `[과거 실전매매 참고 — 이 매매와 내용이 비슷한 순(같은 종목 우선)]\n${pastText || "(비슷한 과거 실전매매 없음)"}\n\n` +
              `아래 항목을 분석 (반드시 [강의록DB]와 당일 카톡을 기본 지식으로 삼을 것):\n` +
              `1. 매매 의도 및 전략 (당일 카톡 근거)\n` +
              `2. 차트 B/S 분석: 첨부 차트(와 이미지 노트)의 B(매수)/S(매도)는 강사의 정답매매다. 이를 강의록 기법 기준으로 분석 — 진입/청산 타이밍이 기법의 트리거·패턴·주의사항과 부합하는지 강의록 근거를 인용. 당일 카톡에서 강사가 밝힌 진입/청산 이유와 차트 B/S를 연결해 설명 (차트가 없으면 이 항목 생략)\n` +
              `3. 강의록 기법과의 연관성 (가장 부합하는 기법 1개와 그 근거)\n` +
-             `4. 핵심 판단 근거 / 과거 유사 매매와 비교\n\n` +
+             `4. 핵심 판단 근거 / 과거 유사 매매와 비교 (위 목록에서 실제로 비슷한 것만. 비슷한 게 없으면 '유사 매매 없음'으로 쓰고 억지로 다른 종목과 비교하지 말 것)\n\n` +
              `※ 응답 맨 끝에 아래 두 줄을 순서대로, 다른 텍스트 없이 정확히 이 형식으로만 출력:\n` +
              `LECTURE:강의록ID  (이번 매매 상황에 가장 적합한 강의록 1개의 ID. 위 [강의록DB]의 [ID:...] 중에서 딱 하나만 고를 것. 적합한 것이 없으면 이 줄 생략)\n` +
-             `SIMILAR:[id1,id2,...]  (과거 유사 매매 중 가장 유사한 것 최대 5개의 ID)`);
+             `SIMILAR:[id1,id2,...]  (위 [과거 실전매매 참고] 중 실제로 유사한 것 최대 5개의 ID. 없으면 SIMILAR:[])`);
       };
       // 본 분석에 직접 첨부할 앞쪽 k장(노트 자리 12KB/묶음 예약)
       const restCount = (k) => N - k;
