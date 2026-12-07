@@ -279,6 +279,9 @@ const normLiveImgs = (arr) => (arr || []).map(x => (typeof x === "string" ? { d:
 const stockList = (s) => (s || "").split(",").map(x => x.trim()).filter(Boolean);
 // 실전매매 분류: "" = 강사 실제 매매(교본) / "강의" = 교육 자료 / "시황" = 시황·테마맵·요약정리(매매 아님, 교본 차트로 쓰지 않음)
 const isLiveTradeEntry = (t) => !t?.category;
+// 이미지별 태그 "시황": 한 기록에 매매 차트와 테마맵·표가 섞여 있을 때, 차트가 아닌 이미지를 표시.
+// 종목 태그가 아니므로 매매일지·흐름분석의 교본 차트 선택(종목 일치)에서 자동으로 빠지고, 실전매매 분석에선 참고 자료로만 읽힘
+const MARKET_IMG_TAG = "시황";
 // 이미지의 유효 종목: 태그가 있으면 태그, 없고 종목이 1개뿐이면 그 종목(자동), 여러 개면 미지정
 const imgStock = (im, stocks) => im.s || (stocks.length === 1 ? stocks[0] : "");
 // 관망(미진입): 매수가·매도가가 모두 비어있는 기록 = 실제 진입 없이 셋업/정답매매만 남긴 복기용 기록
@@ -3916,7 +3919,7 @@ function ImgGrid({ images, onRemove, onReorder, stockOpts, onTag }) {
   const [dragIdx, setDragIdx] = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
   if (!images?.length) return null;
-  const showTag = Array.isArray(stockOpts) && stockOpts.length >= 2 && onTag;  // 종목 여러 개일 때만 이미지별 종목 선택 노출
+  const showTag = Array.isArray(stockOpts) && !!onTag;   // 이미지별 종목·시황 표시(종목 1개면 기본은 그 종목 자동)
 
   const handleDrop = (i) => {
     if (dragIdx === null || dragIdx === i) { setDragIdx(null); setDragOverIdx(null); return; }
@@ -3948,10 +3951,12 @@ function ImgGrid({ images, onRemove, onReorder, stockOpts, onTag }) {
           {onReorder && <div style={{ position: "absolute", bottom: 2, left: 0, right: 0, textAlign: "center", fontSize: 11, color: "#555", pointerEvents: "none" }}>⠿</div>}
           {showTag && (
             <select value={img.s || ""} onChange={e => onTag(i, e.target.value)} onClick={e => e.stopPropagation()}
-              title="이 차트의 종목"
-              style={{ width: 100, marginTop: 3, background: img.s ? "#12301a" : "#2a1a1a", color: img.s ? "#8ee0a0" : "#e0a0a0", border: "1px solid #2a2d3a", borderRadius: 4, fontSize: 10, padding: "2px 3px", boxSizing: "border-box" }}>
-              <option value="">종목?</option>
-              {stockOpts.map(s => <option key={s} value={s}>{s}</option>)}
+              title="이 이미지가 어느 종목 차트인지, 또는 차트가 아닌 시황 자료(테마맵·표 등)인지"
+              style={{ width: 100, marginTop: 3, background: img.s === MARKET_IMG_TAG ? "#3a2f10" : (img.s || stockOpts.length === 1) ? "#12301a" : "#2a1a1a",
+                color: img.s === MARKET_IMG_TAG ? "#f0d080" : (img.s || stockOpts.length === 1) ? "#8ee0a0" : "#e0a0a0", border: "1px solid #2a2d3a", borderRadius: 4, fontSize: 10, padding: "2px 3px", boxSizing: "border-box" }}>
+              <option value="">{stockOpts.length === 1 ? `${stockOpts[0]} (자동)` : stockOpts.length ? "종목?" : "차트"}</option>
+              {stockOpts.length > 1 && stockOpts.map(s => <option key={s} value={s}>{s}</option>)}
+              <option value={MARKET_IMG_TAG}>📰 시황 자료</option>
             </select>
           )}
         </div>
@@ -4218,7 +4223,11 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
       let imgs = target.images?.length ? target.images : [];
       if (!imgs.length) { try { imgs = await sbGetLiveImages(target.id); } catch { /* 이미지 없이 분석 */ } }
       const stocks = stockList(target.stock);
-      const tagOf = (i) => imgStock(imgs[i], stocks) || "미지정(차트 상단 인쇄 종목명으로 판단)";
+      const tagOf = (i) => {
+        const st = imgStock(imgs[i], stocks);
+        if (st === MARKET_IMG_TAG) return "시황 자료(매매 차트 아님 — B/S를 찾지 말고 테마·종목·수치만 참고)";
+        return st || "미지정(차트 상단 인쇄 종목명으로 판단)";
+      };
       // 장수 제한 없음: 전송용 축소 후, 본 분석에 앞쪽부터 용량(4.2MB) 안에서 최대한 첨부하고
       // 남는 이미지는 묶음별로 먼저 '이미지 노트'(보이는 내용 정리)를 만들어 본 분석에 텍스트로 넘김 → 모든 이미지가 한 번씩 반영
       const small = [];
