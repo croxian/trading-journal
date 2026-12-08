@@ -277,7 +277,7 @@ const sbDeleteFlowReview = async (id) => {
 const normLiveImgs = (arr) => (arr || []).map(x => (typeof x === "string" ? { d: x, s: "" } : { d: x.d, s: x.s || "" }));
 // 종목 필드(콤마로 여러 개 가능) → 배열
 const stockList = (s) => (s || "").split(",").map(x => x.trim()).filter(Boolean);
-// 실전매매 분류: "" = 강사 실제 매매(교본) / "강의" = 교육 자료 / "시황" = 시황·테마맵·요약정리(매매 아님, 교본 차트로 쓰지 않음)
+// 실전매매 분류: "" = 강사 실제 매매(교본, 요약정리 포함) / "강의" = 교육 자료
 const isLiveTradeEntry = (t) => !t?.category;
 // 이미지별 태그 "시황": 한 기록에 매매 차트와 테마맵·표가 섞여 있을 때, 차트가 아닌 이미지를 표시.
 // 종목 태그가 아니므로 매매일지·흐름분석의 교본 차트 선택(종목 일치)에서 자동으로 빠지고, 실전매매 분석에선 참고 자료로만 읽힘
@@ -2181,8 +2181,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
       try {
         const allLive = (await sbGetLiveTrades()).map(rowToLiveTrade);
         lectureLives = allLive.filter(t => t.category === "강의");
-        const liveMatches = allLive.filter(t => t.date === base.date && isLiveTradeEntry(t));   // 강의·시황 제외(시황 이미지가 교본 차트로 붙던 문제)
-        const dayMarket = allLive.filter(t => t.date === base.date && t.category === "시황");
+        const liveMatches = allLive.filter(t => t.date === base.date && isLiveTradeEntry(t));   // 강의 제외
         if (liveMatches.length) {
           liveSection = liveMatches.map(t => `[${t.stock}]${t.title ? ` ${t.title}` : ""}\n${(t.textContent || "").slice(0, 400)}`).join('\n---\n');
           const sameStock = liveMatches.filter(t => matchStock(t.stock, base.stock));
@@ -2198,8 +2197,6 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
             (sameStock.length ? picked : picked.slice(0, 3)).forEach(im => liveImgSrc.push(im.d));   // 같은 종목 교본은 전부, 다른 종목 참고는 교본당 3장
           }
         }
-        if (dayMarket.length) liveSection = (liveSection ? liveSection + "\n---\n" : "") +
-          dayMarket.map(t => `[당일 시황·요약(매매 아님)${t.title ? ` ${t.title}` : ""}]\n${(t.summary || t.textContent || "").slice(0, 600)}`).join('\n---\n');
       } catch { /* 실전매매 기록 없이 분석 */ }
 
       // 6. 과거 분석 수정 피드백(가변 — 바뀌어도 고정 블록 캐시를 깨지 않게)
@@ -2515,7 +2512,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
       let flowLivesArr = [];
       try {
         const lives = (await sbGetLiveTrades()).map(rowToLiveTrade)
-          .filter(l => l.category !== "강의" && l.date && l.date >= d0 && l.date <= d1)   // 시황은 아래에서 참고 줄로만
+          .filter(l => l.category !== "강의" && l.date && l.date >= d0 && l.date <= d1)
           .sort((a, b) => a.date.localeCompare(b.date));
         const flowLives = lives.filter(l => isLiveTradeEntry(l) && inFlow(l.stock));
         flowLivesArr = flowLives;
@@ -2525,7 +2522,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
           return `[${l.date} 강사 ${l.stock}${l.title ? ` · ${l.title}` : ""} | ${tag}]\n${l.textContent || "(카톡 원문 없음)"}${l.summary ? `\n  ▶요약: ${l.summary}` : ""}`;
         }).join("\n---\n");
         const others = lives.filter(l => !flowLives.includes(l));
-        if (others.length) liveOtherSection = others.map(l => `${l.date}${l.category === "시황" ? " [시황·요약]" : ""} ${l.stock || ""}${l.title ? ` · ${l.title}` : ""}${l.summary ? ` — ${l.summary}` : ""}`).join("\n");
+        if (others.length) liveOtherSection = others.map(l => `${l.date} ${l.stock || ""}${l.title ? ` · ${l.title}` : ""}${l.summary ? ` — ${l.summary}` : ""}`).join("\n");
       } catch { liveFlowSection = "(실전매매 조회 실패)"; }
 
       const items = targets.map(t => {
@@ -4208,9 +4205,8 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
     const target = selected; // 분석 중 다른 종목으로 이동/이탈해도 원래 대상에 저장
     if (!target?.textContent) { setFeedback("❌ 내용이 없습니다."); return; }
     const isLecture = target.category === "강의";   // 강의(교육) 항목은 매매 B/S가 아닌 '강의 요점 정리'로 분석
-    const isMarket = target.category === "시황";    // 시황·테마맵·요약정리: 매매가 아니므로 B/S 분석 없이 시장 정리
-    const isDoc = isLecture || isMarket;
-    const kindLabel = isLecture ? "강의 정리" : isMarket ? "시황 정리" : "실전매매 분석";
+    const isDoc = isLecture;
+    const kindLabel = isLecture ? "강의 정리" : "실전매매 분석";
     setAiLoading(true); onBg?.("l-single", `${kindLabel} 중…`);
     try {
       const pastArr = isDoc ? [] : rankSimilarLives(target, lTrades, 10);   // 최근 10건이 아니라 이 매매와 비슷한 순(같은 종목 우선)
@@ -4235,8 +4231,6 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
       const N = small.length;
       const sysMain = isLecture
         ? "주식 매매 강의(교육) 정리 전문가. 강사가 남긴 강의/원칙 메시지를 핵심 원칙·기준·적용법·주의사항으로 구조화하고 관련 강의록 기법과 연결한다. 강의에 없는 내용을 일반론으로 지어내지 않는다."
-        : isMarket
-        ? "주식 시황 정리 전문가. 강사가 남긴 시황·테마맵·요약 자료에서 시장 흐름·주도 테마·강세 종목·강사 관점을 정리한다. 자료에 없는 내용을 지어내지 않고, 매매 B/S 분석은 하지 않는다."
         : "주식 실전매매 분석 전문가. 강사(교본)의 카카오톡 매매 메시지와 차트의 B/S를 강의록 기법에 근거해 분석한다. 강의록에 없는 내용을 일반론으로 단정하지 않고, 차트에서 실제로 보이는 것만 사용한다.";
       const imgHead = (k, noted) => {
         if (!N) return "";
@@ -4268,19 +4262,6 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
              `## 3. 주의사항 / 흔한 실수\n` +
              `## 4. 관련 강의록 기법과의 연결\n\n` +
              `※ 응답 맨 끝에 다른 텍스트 없이 딱 한 줄: LECTURE:강의록ID  (이 강의와 가장 관련된 강의록 1개의 ID, 위 [강의록DB]의 [ID:...] 중에서. 없으면 생략)`)
-          : isMarket
-          ? (`[시황·요약 자료 — 매매 기록 아님]\n제목:${target.title || "-"}${target.date ? ` (${target.date})` : ""}` +
-             (target.stock ? `\n관심 종목(사용자 입력): ${target.stock}` : "") + `\n원문:\n${target.textContent || "(없음)"}\n\n` +
-             (N ? `[첨부 이미지 — ${imgHead(k, !!notes)}] 테마맵·지수·순위표 등 시황 자료다. 매매 차트가 아니므로 B/S 분석은 하지 말고, 이미지에 실제로 보이는 테마·종목·등락률·수치만 옮길 것.\n\n` : "") +
-             noteSec +
-             `[강의록DB]\n${techSummary || "(없음)"}\n\n` +
-             `위 자료를 아래로 정리(마크다운). 자료(원문·이미지·이미지 노트)에 실제로 있는 내용만 쓸 것:\n` +
-             `## 1. 시장 요약 — 지수 흐름·거래대금·시장 분위기\n` +
-             `## 2. 주도 테마·섹터 — 테마별 재료와 강세 종목(등락률 포함)\n` +
-             `## 3. 강사 관점·코멘트 — 원문에서 강사가 강조한 것(없으면 '원문 없음')\n` +
-             (target.stock ? `## 4. 관심 종목(${target.stock}) — 자료에 언급이 있으면 정리, 없으면 '자료에 언급 없음'\n## 5. 다음 날 체크포인트 — 자료 근거로 볼 만한 테마·종목·조건\n\n`
-                           : `## 4. 다음 날 체크포인트 — 자료 근거로 볼 만한 테마·종목·조건\n\n`) +
-             `※ 응답 맨 끝에 다른 텍스트 없이 딱 한 줄: LECTURE:강의록ID  (이 시황에서 다시 보면 도움될 강의록 1개의 ID, 위 [강의록DB]의 [ID:...] 중에서. 없으면 생략)`)
           : (`[현재 실전매매(강사 교본)]\n종목:${target.stock} 날짜:${target.date}\n당일 카톡 원문:\n${target.textContent}\n\n` +
              `${chartNoteOf(k, !!notes)}\n\n` +
              noteSec +
@@ -4304,7 +4285,7 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
       let notes = "";
       if (k < N) {
         const noteHead = (a, z) => (isDoc
-          ? `[${isLecture ? "강의(교육) 자료" : "시황·요약 자료(매매 아님)"}] 제목:${target.title || "-"}${target.date ? ` (${target.date})` : ""}\n원문:\n${target.textContent}\n\n`
+          ? `[강의(교육) 자료] 제목:${target.title || "-"}${target.date ? ` (${target.date})` : ""}\n원문:\n${target.textContent}\n\n`
           : `[실전매매(강사 교본)] 종목:${target.stock} 날짜:${target.date}\n당일 카톡 원문:\n${target.textContent}\n\n` +
             `차트 규칙: B/S 오각형=강사 실제 매수/매도(정답매매). %주석·수평선·최고/최저 옆 가격은 매매가 아님. ${CHART_TF_NOTE}\n\n`) +
           `첨부 이미지는 전체 ${N}장 중 ${a + 1}~${z + 1}번이다(순서대로${isDoc ? "" : `, 종목: ${Array.from({ length: z - a + 1 }, (_, j) => `${a + j + 1}번=${tagOf(a + j)}`).join(" / ")}`}).\n` +
@@ -4401,7 +4382,6 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
             <select value={form.category || ""} onChange={e => setForm(f => ({ ...f, category: e.target.value }))} style={{ ...iStyle, colorScheme: "dark" }}>
               <option value="">일반 실전매매</option>
               <option value="강의">📚 강의 (모든 매매일지 AI 분석 레퍼런스로 활용)</option>
-              <option value="시황">📰 시황·요약 (테마맵·시장 정리 — 매매 차트로 쓰지 않음)</option>
             </select>
           </div>
           <div style={{ marginBottom: 12 }}>
@@ -4471,18 +4451,17 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
       {!loading && view === "list" && !selected && (() => {
         const matcher = makeMatcher(search);
         const isLec = (t) => t.category === "강의";
-        const isMkt = (t) => t.category === "시황";
-        const byCat = catView === "lecture" ? lTrades.filter(isLec) : catView === "market" ? lTrades.filter(isMkt) : catView === "trade" ? lTrades.filter(isLiveTradeEntry) : lTrades;
+        const byCat = catView === "lecture" ? lTrades.filter(isLec) : catView === "trade" ? lTrades.filter(isLiveTradeEntry) : lTrades;
         const list = matcher ? byCat.filter(t => matcher(`${t.textContent || ""} ${t.title || ""} ${t.stock || ""}`)) : byCat;
         const terms = searchTerms(search);
-        const nLec = lTrades.filter(isLec).length, nMkt = lTrades.filter(isMkt).length;
+        const nLec = lTrades.filter(isLec).length;
         const searchBox = (
           <>
           <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
-            {[["all", `전체 ${lTrades.length}`], ["lecture", `📚 강의 ${nLec}`], ["market", `📰 시황 ${nMkt}`], ["trade", `매매 ${lTrades.length - nLec - nMkt}`]].map(([v, label]) => (
+            {[["all", `전체 ${lTrades.length}`], ["lecture", `📚 강의 ${nLec}`], ["trade", `매매 ${lTrades.length - nLec}`]].map(([v, label]) => (
               <button key={v} onClick={() => pickCat(v)}
                 style={{ padding: "4px 12px", borderRadius: 14, cursor: "pointer", fontSize: 12, fontWeight: catView === v ? 700 : 400,
-                  background: catView === v ? (v === "lecture" ? "#2e7d32" : v === "market" ? "#b7791f" : "#4f8ef7") : "#1a1d27", color: catView === v ? "#fff" : "#aaa",
+                  background: catView === v ? (v === "lecture" ? "#2e7d32" : "#4f8ef7") : "#1a1d27", color: catView === v ? "#fff" : "#aaa",
                   border: `1px solid ${catView === v ? "transparent" : "#2a2d3a"}` }}>{label}</button>
             ))}
           </div>
@@ -4517,7 +4496,6 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
             onMouseLeave={e => e.currentTarget.style.borderColor = "#2a2d3a"}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               {t.category === "강의" && <span style={{ background: "#2e7d32", color: "#fff", fontSize: 10, fontWeight: 700, padding: "1px 6px", borderRadius: 3 }}>📚 강의</span>}
-              {t.category === "시황" && <span style={{ background: "#b7791f", color: "#fff", fontSize: 10, fontWeight: 700, padding: "1px 6px", borderRadius: 3 }}>📰 시황</span>}
               <span style={{ fontWeight: 700 }}>{t.title || t.stock || "제목 없음"}</span>
               {!groupByDate && <span style={{ fontSize: 12, color: "#666" }}>{t.date}</span>}
               {t.images?.length > 0 && <span style={{ fontSize: 11, color: "#555" }}>🖼️ {t.images.length}장</span>}
@@ -4753,7 +4731,6 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
                   <select value={editForm.category || ""} onChange={e => setEditForm(f => ({ ...f, category: e.target.value }))} style={{ ...iStyle, colorScheme: "dark" }}>
                     <option value="">일반 실전매매</option>
                     <option value="강의">📚 강의 (모든 매매일지 AI 분석 레퍼런스로 활용)</option>
-                    <option value="시황">📰 시황·요약 (테마맵·시장 정리 — 매매 차트로 쓰지 않음)</option>
                   </select>
                 </div>
                 <div style={{ marginBottom: 12 }}>
@@ -5038,7 +5015,7 @@ function MonthlyReviewTab({ techniques = [], onOpenTrade, onOpenLecture, onBg })
 
   // 이번 달 데이터 + 계산
   const monthTrades = trades.filter(t => (t.date || "").startsWith(month) && !t.deletedAt);
-  const monthLives = lives.filter(t => (t.date || "").startsWith(month) && !t.deletedAt && isLiveTradeEntry(t));   // 강의·시황 제외
+  const monthLives = lives.filter(t => (t.date || "").startsWith(month) && !t.deletedAt && isLiveTradeEntry(t));   // 강의 제외
   const scored = monthTrades.filter(t => t.pnlRate !== "" && t.pnlRate != null);
   const wins = scored.filter(t => parseFloat(t.pnlRate) > 0).length;
   const principledN = scored.filter(isPrincipledStop).length;   // 원칙에 맞는 손절
