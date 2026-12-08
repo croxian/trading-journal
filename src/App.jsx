@@ -2583,7 +2583,7 @@ function JournalTab({ techniques, onOpenLecture, pendingTradeId, onPendingTradeC
           const ls = stockList(l.stock);
           let picked = imgs.filter(im => { const st = imgStock(im, ls); return st && stocks.some(x => matchStock(st, x)); });
           if (!picked.length) picked = imgs.filter(im => !imgStock(im, ls));   // 흐름 종목 태그가 없으면 태그 없는 이미지만(다른 종목 태그 제외)
-          picked.forEach(im => pushImg(im.d, `${d} 강사 교본 차트 — ${imgStock(im, ls) || l.stock} (B/S=강사 실제 체결=정답)`, d));
+          picked.forEach(im => pushImg(im.d, `${d} 강사 기록 이미지 — ${im.s || l.stock} (매매 차트면 B/S=강사 실제 체결=정답, 테마맵·지수·표 등 차트가 아니면 시황 참고로만)`, d));
         }
       }
       for (const c of chartList) c.d = await shrinkForAI(c.d);
@@ -3951,11 +3951,11 @@ function ImgGrid({ images, onRemove, onReorder, stockOpts, onTag }) {
           {onReorder && <div style={{ position: "absolute", bottom: 2, left: 0, right: 0, textAlign: "center", fontSize: 11, color: "#555", pointerEvents: "none" }}>⠿</div>}
           {showTag && (
             <select value={img.s || ""} onChange={e => onTag(i, e.target.value)} onClick={e => e.stopPropagation()}
-              title="이 이미지가 어느 종목 차트인지, 또는 차트가 아닌 시황 자료(테마맵·표 등)인지"
-              style={{ width: 100, marginTop: 3, background: img.s === MARKET_IMG_TAG ? "#3a2f10" : (img.s || stockOpts.length === 1) ? "#12301a" : "#2a1a1a",
-                color: img.s === MARKET_IMG_TAG ? "#f0d080" : (img.s || stockOpts.length === 1) ? "#8ee0a0" : "#e0a0a0", border: "1px solid #2a2d3a", borderRadius: 4, fontSize: 10, padding: "2px 3px", boxSizing: "border-box" }}>
-              <option value="">{stockOpts.length === 1 ? `${stockOpts[0]} (자동)` : stockOpts.length ? "종목?" : "차트"}</option>
-              {stockOpts.length > 1 && stockOpts.map(s => <option key={s} value={s}>{s}</option>)}
+              title="보통은 '자동 판별'로 두면 AI가 이미지를 보고 차트/시황 자료를 구분합니다. 확실히 정하고 싶을 때만 지정"
+              style={{ width: 100, marginTop: 3, background: img.s === MARKET_IMG_TAG ? "#3a2f10" : img.s ? "#12301a" : "#1a1d27",
+                color: img.s === MARKET_IMG_TAG ? "#f0d080" : img.s ? "#8ee0a0" : "#999", border: "1px solid #2a2d3a", borderRadius: 4, fontSize: 10, padding: "2px 3px", boxSizing: "border-box" }}>
+              <option value="">자동 판별</option>
+              {stockOpts.map(s => <option key={s} value={s}>{s} 차트</option>)}
               <option value={MARKET_IMG_TAG}>📰 시황 자료</option>
             </select>
           )}
@@ -4224,9 +4224,9 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
       if (!imgs.length) { try { imgs = await sbGetLiveImages(target.id); } catch { /* 이미지 없이 분석 */ } }
       const stocks = stockList(target.stock);
       const tagOf = (i) => {
-        const st = imgStock(imgs[i], stocks);
+        const st = imgs[i]?.s || "";   // 사용자가 직접 지정한 것만 확정, 나머지는 AI가 이미지를 보고 판단
         if (st === MARKET_IMG_TAG) return "시황 자료(매매 차트 아님 — B/S를 찾지 말고 테마·종목·수치만 참고)";
-        return st || "미지정(차트 상단 인쇄 종목명으로 판단)";
+        return st || `자동 판별(매매 차트면 상단 인쇄 종목명 확인${stocks.length ? `, 기록 종목: ${stocks.join("·")}` : ""} / 테마맵·지수·표 등이면 시황 참고)`;
       };
       // 장수 제한 없음: 전송용 축소 후, 본 분석에 앞쪽부터 용량(4.2MB) 안에서 최대한 첨부하고
       // 남는 이미지는 묶음별로 먼저 '이미지 노트'(보이는 내용 정리)를 만들어 본 분석에 텍스트로 넘김 → 모든 이미지가 한 번씩 반영
@@ -4244,7 +4244,7 @@ function RealTradeTab({ techniques = [], onOpenLecture, onBg }) {
         return `전체 ${N}장 중 ${att}${noted ? ` · ${k + 1}~${N}번은 아래 [이미지 노트]로 정리됨(먼저 이미지를 보고 정리한 내용)` : ""}`;
       };
       const chartNoteOf = (k, noted) => N
-        ? `[첨부 차트 이미지 — ${imgHead(k, noted)}] 이 실전매매(강사 교본)의 차트다. 아래 규칙으로 B/S를 분석할 것:\n` +
+        ? `[첨부 이미지 — ${imgHead(k, noted)}] 이 실전매매(강사 교본)의 첨부 이미지다. 매매 차트와 시황 자료(테마맵·지수·순위표·뉴스 캡처 등)가 섞여 있을 수 있다 — 먼저 이미지마다 어느 쪽인지 판별하고, 매매 차트만 아래 규칙으로 B/S를 분석할 것. 시황 자료는 그날 시장·테마 맥락으로만 정리하고 B/S를 찾지 말 것:\n` +
           `- 파란/빨간 오각형(B/S 글자)은 강사가 실제 체결한 매수(B)/매도(S) 지점이며, 이 강사의 B/S가 곧 정답매매(모범 답안)다. 차트는 좌→우 시간순(왼쪽=과거).\n` +
           `- 실전매매 차트엔 네모/동그라미(정답매매 표식)가 없다. 정답 타점을 따로 찾지 말고 강사의 B/S를 정답으로 간주할 것.\n` +
           `- 차트의 %주석·수평선·'최고/최저' 옆 가격은 손익이나 매매가가 아니다(HTS 자동표시). 진입/청산가는 B/S 마커 위치로 판단.\n` +
